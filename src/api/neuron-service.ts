@@ -1,12 +1,19 @@
 import { ApiClient } from './api-client.js';
 import type {
   BrainCounts,
+  BrainGraphDto,
+  BrainGraphPageDto,
+  BrainGraphQuery,
   NeuronDto,
   NeuronTypeDto,
   SynapseDto,
   PaginatedResponse,
-  BrainGraphData,
 } from './types.js';
+
+/** Called after each page of a list request, with the running and total record counts. */
+export type ListProgress = (loaded: number, total: number) => void;
+
+const LIST_PAGE_SIZE = 255;
 
 export class NeuronService {
   constructor(private readonly api: ApiClient) {}
@@ -31,20 +38,9 @@ export class NeuronService {
     };
   }
 
-  async listNeurons(brainId: string): Promise<NeuronDto[]> {
-    const all: NeuronDto[] = [];
-    let page = 1;
-    const pageSize = 255;
-    while (true) {
-      const resp = await this.api.get<PaginatedResponse<NeuronDto>>(
-        `/api/neurons?brainId=${brainId}&pageSize=${pageSize}&pageNumber=${page}`
-      );
-      if (!resp?.records) break;
-      all.push(...resp.records);
-      if (page >= resp.totalPages) break;
-      page++;
-    }
-    return all;
+  /** Every neuron in the brain, with content. Works on cloud and Hive Server. */
+  async listNeurons(brainId: string, onProgress?: ListProgress): Promise<NeuronDto[]> {
+    return this.listAll<NeuronDto>(`/api/neurons?brainId=${brainId}`, onProgress);
   }
 
   async listNeuronTypes(brainId: string): Promise<NeuronTypeDto[]> {
@@ -54,84 +50,52 @@ export class NeuronService {
     return resp?.records ?? [];
   }
 
-  async listSynapses(brainId: string): Promise<SynapseDto[]> {
-    const all: SynapseDto[] = [];
-    let page = 1;
-    const pageSize = 255;
-    while (true) {
-      const resp = await this.api.get<PaginatedResponse<SynapseDto>>(
-        `/api/synapses?brainId=${brainId}&pageSize=${pageSize}&pageNumber=${page}`
-      );
-      if (!resp?.records) break;
-      all.push(...resp.records);
-      if (page >= resp.totalPages) break;
-      page++;
-    }
-    return all;
+  /** Every synapse in the brain. Works on cloud and Hive Server. */
+  async listSynapses(brainId: string, onProgress?: ListProgress): Promise<SynapseDto[]> {
+    return this.listAll<SynapseDto>(`/api/synapses?brainId=${brainId}`, onProgress);
   }
 
-  async listNeuronsProgressive(
-    brainId: string,
-    onPage: (page: number, records: NeuronDto[]) => void | Promise<void>,
-  ): Promise<NeuronDto[]> {
-    const all: NeuronDto[] = [];
-    let page = 1;
-    const pageSize = 50;
-    while (true) {
-      const resp = await this.api.get<PaginatedResponse<NeuronDto>>(
-        `/api/neurons?brainId=${brainId}&pageSize=${pageSize}&pageNumber=${page}`
-      );
-      if (!resp?.records || resp.records.length === 0) break;
-      all.push(...resp.records);
-      await onPage(page, resp.records);
-      if (page >= resp.totalPages) break;
-      page++;
-    }
-    return all;
+  async getNeuron(neuronId: string): Promise<NeuronDto> {
+    return this.api.get<NeuronDto>(`/api/neurons/${encodeURIComponent(neuronId)}`);
   }
 
-  async listSynapsesProgressive(
-    brainId: string,
-    onPage: (page: number, records: SynapseDto[]) => void | Promise<void>,
-  ): Promise<SynapseDto[]> {
-    const all: SynapseDto[] = [];
-    let page = 1;
-    const pageSize = 50;
-    while (true) {
-      const resp = await this.api.get<PaginatedResponse<SynapseDto>>(
-        `/api/synapses?brainId=${brainId}&pageSize=${pageSize}&pageNumber=${page}`
-      );
-      if (!resp?.records || resp.records.length === 0) break;
-      all.push(...resp.records);
-      await onPage(page, resp.records);
-      if (page >= resp.totalPages) break;
-      page++;
-    }
-    return all;
+  /**
+   * A bounded graph of the brain without content: the most connected neurons first, or the
+   * neighbourhood of a focus neuron. The server clamps `limit` to 1..2000.
+   */
+  async getGraph(brainId: string, query: BrainGraphQuery = {}): Promise<BrainGraphDto> {
+    const params = new URLSearchParams();
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.focusNeuronId) params.set('focusNeuronId', query.focusNeuronId);
+    if (query.depth) params.set('depth', query.depth);
+    const qs = params.toString();
+    return this.api.get<BrainGraphDto>(`/api/brains/${encodeURIComponent(brainId)}/graph${qs ? `?${qs}` : ''}`);
+  }
+
+  /** One page of the whole graph, in the same order as {@link getGraph} without a focus. */
+  async getGraphPage(brainId: string, pageSize: number, cursor?: string): Promise<BrainGraphPageDto> {
+    const params = new URLSearchParams({ pageSize: String(pageSize) });
+    if (cursor) params.set('cursor', cursor);
+    return this.api.get<BrainGraphPageDto>(`/api/brains/${encodeURIComponent(brainId)}/graph/pages?${params}`);
   }
 
   async updateNeuron(neuronId: string, data: { name: string; content: string; neuronTypeId: string }): Promise<NeuronDto> {
     return this.api.put<NeuronDto>(`/api/neurons/${neuronId}`, data);
   }
 
-  async getBrainGraphData(brainId: string, brainName: string): Promise<BrainGraphData> {
-    const [neurons, neuronTypes, synapses] = await Promise.all([
-      this.listNeurons(brainId),
-      this.listNeuronTypes(brainId),
-      this.listSynapses(brainId),
-    ]);
-
-    return {
-      brainId,
-      brainName,
-      neurons,
-      neuronTypes,
-      synapses,
-      counts: {
-        neurons: neurons.length,
-        neuronTypes: neuronTypes.length,
-        synapses: synapses.length,
-      },
-    };
+  private async listAll<T>(basePath: string, onProgress?: ListProgress): Promise<T[]> {
+    const all: T[] = [];
+    let page = 1;
+    while (true) {
+      const resp = await this.api.get<PaginatedResponse<T>>(
+        `${basePath}&pageSize=${LIST_PAGE_SIZE}&pageNumber=${page}`
+      );
+      if (!resp?.records || resp.records.length === 0) break;
+      all.push(...resp.records);
+      onProgress?.(all.length, resp.totalRecords ?? all.length);
+      if (page >= resp.totalPages) break;
+      page++;
+    }
+    return all;
   }
 }

@@ -124,13 +124,63 @@ export interface SynapseDto {
   brainId: string;
 }
 
-export interface BrainGraphData {
+// GET /api/brains/{id}/graph and /graph/pages (cloud API only; Hive Server has neither).
+// Neurons come without content, most connected first.
+
+export interface BrainGraphNode {
+  id: string;
+  name: string;
+  typeId: string;
+  /** Synapses touching this neuron across the whole brain, not just the loaded part. */
+  degree: number;
+}
+
+export interface BrainGraphLink {
+  id: string;
+  source: string;
+  target: string;
+  label?: string | null;
+}
+
+export interface BrainGraphType {
+  id: string;
+  name: string;
+}
+
+export interface BrainGraphTotals {
+  neurons: number;
+  synapses: number;
+  neuronTypes: number;
+}
+
+export interface BrainGraphDto {
   brainId: string;
-  brainName: string;
-  neurons: NeuronDto[];
-  neuronTypes: NeuronTypeDto[];
-  synapses: SynapseDto[];
-  counts: BrainCounts;
+  focusId?: string | null;
+  types: BrainGraphType[];
+  nodes: BrainGraphNode[];
+  links: BrainGraphLink[];
+  totals: BrainGraphTotals;
+  /** True when more neurons qualified than the limit allowed. */
+  truncated: boolean;
+}
+
+export interface BrainGraphPageDto {
+  brainId: string;
+  /** First page only. */
+  types?: BrainGraphType[] | null;
+  /** First page only. */
+  totals?: BrainGraphTotals | null;
+  nodes: BrainGraphNode[];
+  /** Each link appears once, on the page where its later end appears. */
+  links: BrainGraphLink[];
+  /** Null on the last page. */
+  nextCursor?: string | null;
+}
+
+export interface BrainGraphQuery {
+  limit?: number;
+  focusNeuronId?: string;
+  depth?: '1' | '2' | 'all';
 }
 
 // Message types for webview ↔ extension host communication.

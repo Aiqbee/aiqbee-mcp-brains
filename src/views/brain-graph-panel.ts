@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { NeuronService } from '../api/neuron-service.js';
 import type { BrainWithAccessDto } from '../api/types.js';
 import type { ServerSession } from '../connection/server-session.js';
+import { BrainGraphLoader, MAX_GRAPH_NEURONS, type GraphLoadSink } from './brain-graph-loader.js';
 
 const log = vscode.window.createOutputChannel('Aiqbee Brain Graph');
 
@@ -23,6 +24,9 @@ export class BrainGraphPanel {
   private readonly neuronService: NeuronService;
   private readonly disposables: vscode.Disposable[] = [];
   private sessionAvailable = true;
+  private loader: BrainGraphLoader | undefined;
+  /** True once the first view has been sent, so a retry only loads what is missing. */
+  private firstViewSent = false;
 
   private constructor(
     panel: vscode.WebviewPanel,
@@ -42,8 +46,21 @@ export class BrainGraphPanel {
       this.panel.webview.onDidReceiveMessage(async (message) => {
         switch (message.type) {
           case 'ready':
-            await this.sendGraphData();
             this.postSessionState();
+            await this.startLoad();
+            break;
+          case 'retryLoad':
+            if (this.firstViewSent && this.loader) {
+              await this.loader.loadMore();
+            } else {
+              await this.startLoad();
+            }
+            break;
+          case 'loadNeuron':
+            await this.handleLoadNeuron(message);
+            break;
+          case 'expandNeuron':
+            await this.handleExpandNeuron(message);
             break;
           case 'saveNeuron':
             await this.handleSaveNeuron(message);
@@ -61,6 +78,7 @@ export class BrainGraphPanel {
     );
 
     this.panel.onDidDispose(() => {
+      this.loader?.cancel();
       BrainGraphPanel.panels.delete(this.key);
       this.disposables.forEach((d) => d.dispose());
     });
@@ -86,7 +104,7 @@ export class BrainGraphPanel {
         enableScripts: true,
         retainContextWhenHidden: true,
         localResourceRoots: [
-          vscode.Uri.joinPath(extensionUri, 'media'),
+          vscode.Uri.joinPath(extensionUri, 'dist', 'media'),
         ],
       },
     );
@@ -116,49 +134,89 @@ export class BrainGraphPanel {
     );
   }
 
-  private async sendGraphData(): Promise<void> {
+  /** Loads the brain from the start, cancelling any load already running. */
+  private async startLoad(): Promise<void> {
+    this.loader?.cancel();
+    this.firstViewSent = false;
+    const loader: BrainGraphLoader = new BrainGraphLoader(
+      this.neuronService,
+      (fn) => this.session.call(fn),
+      this.brainId,
+      this.createSink((): boolean => this.loader === loader),
+      { listFallback: this.session.entry.kind === 'hive' },
+    );
+    this.loader = loader;
+    log.appendLine(`[${this.brainName}] Loading graph...`);
     try {
-      this.panel.webview.postMessage({ type: 'loading', loading: true });
-      log.appendLine(`[${this.brainName}] Starting graph data load...`);
-
-      // Phase 1: Counts (fast — pageSize=1 just to get totals)
-      log.appendLine(`[${this.brainName}] Fetching counts...`);
-      const counts = await this.session.call(() => this.neuronService.getBrainCounts(this.brainId));
-      log.appendLine(`[${this.brainName}] Counts: ${counts.neurons} neurons, ${counts.neuronTypes} types, ${counts.synapses} synapses`);
-      this.panel.webview.postMessage({ type: 'graphCounts', counts });
-
-      // Phase 2: Neuron types (usually small, needed for colors)
-      log.appendLine(`[${this.brainName}] Fetching neuron types...`);
-      const neuronTypes = await this.session.call(() => this.neuronService.listNeuronTypes(this.brainId));
-      log.appendLine(`[${this.brainName}] Got ${neuronTypes.length} neuron types`);
-      this.panel.webview.postMessage({ type: 'graphNeuronTypes', neuronTypes });
-
-      // Phase 3: Neurons (paged, progressive)
-      log.appendLine(`[${this.brainName}] Fetching neurons...`);
-      const neurons = await this.session.call(() => this.neuronService.listNeuronsProgressive(this.brainId, (page, items) => {
-        log.appendLine(`[${this.brainName}] Neurons page ${page}: ${items.length} items`);
-        this.panel.webview.postMessage({ type: 'graphNeuronsPage', neurons: items, page });
-      }));
-      log.appendLine(`[${this.brainName}] Total neurons: ${neurons.length}`);
-
-      // Phase 4: Synapses (paged, progressive)
-      log.appendLine(`[${this.brainName}] Fetching synapses...`);
-      const synapses = await this.session.call(() => this.neuronService.listSynapsesProgressive(this.brainId, (page, items) => {
-        log.appendLine(`[${this.brainName}] Synapses page ${page}: ${items.length} items`);
-        this.panel.webview.postMessage({ type: 'graphSynapsesPage', synapses: items, page });
-      }));
-      log.appendLine(`[${this.brainName}] Total synapses: ${synapses.length}`);
-
-      // Phase 5: Signal complete
-      this.panel.webview.postMessage({ type: 'graphComplete' });
-      log.appendLine(`[${this.brainName}] Graph data load complete`);
+      await loader.load();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log.appendLine(`[${this.brainName}] ERROR: ${msg}`);
-      if (err instanceof Error && err.stack) {
-        log.appendLine(err.stack);
-      }
-      this.panel.webview.postMessage({ type: 'error', message: msg });
+      if (this.loader !== loader) return;
+      this.logError(err);
+      this.panel.webview.postMessage({ type: 'error', message: errorMessage(err) });
+    }
+  }
+
+  /** Posts the loader's output to the webview while `isCurrent()` holds. */
+  private createSink(isCurrent: () => boolean): GraphLoadSink {
+    const post = (message: unknown) => {
+      if (isCurrent()) this.panel.webview.postMessage(message);
+    };
+    return {
+      meta: ({ totals, types, canExpand }) => {
+        log.appendLine(`[${this.brainName}] ${totals.neurons} neurons, ${totals.neuronTypes} types, ${totals.synapses} synapses`);
+        post({ type: 'graphMeta', totals, types, canExpand, limit: MAX_GRAPH_NEURONS });
+      },
+      batch: (nodes, links) => {
+        this.firstViewSent = this.firstViewSent || isCurrent();
+        log.appendLine(`[${this.brainName}] +${nodes.length} neurons, +${links.length} synapses`);
+        post({ type: 'graphBatch', nodes, links });
+      },
+      progress: (message) => post({ type: 'graphProgress', message }),
+      done: ({ loaded, total }) => {
+        log.appendLine(`[${this.brainName}] Loaded ${loaded} of ${total} neurons`);
+        post({ type: 'graphDone', loaded, total });
+      },
+      backgroundError: (message) => {
+        log.appendLine(`[${this.brainName}] Loading more failed: ${message}`);
+        post({ type: 'graphBackgroundError', message });
+      },
+    };
+  }
+
+  /** Content is fetched only when a neuron is opened, so editing always starts from the latest. */
+  private async handleLoadNeuron(message: { neuronId: string; requestId: number }): Promise<void> {
+    try {
+      const neuron = await this.session.call(() => this.neuronService.getNeuron(message.neuronId));
+      this.panel.webview.postMessage({
+        type: 'neuronDetail',
+        requestId: message.requestId,
+        neuronId: message.neuronId,
+        name: neuron.name,
+        content: neuron.content ?? '',
+      });
+    } catch (err) {
+      this.panel.webview.postMessage({
+        type: 'neuronDetailError',
+        requestId: message.requestId,
+        neuronId: message.neuronId,
+        message: errorMessage(err),
+      });
+    }
+  }
+
+  private async handleExpandNeuron(message: { neuronId: string }): Promise<void> {
+    try {
+      const added = (await this.loader?.expand(message.neuronId)) ?? 0;
+      this.panel.webview.postMessage({ type: 'expandResult', neuronId: message.neuronId, added });
+    } catch (err) {
+      this.panel.webview.postMessage({ type: 'expandError', neuronId: message.neuronId, message: errorMessage(err) });
+    }
+  }
+
+  private logError(err: unknown): void {
+    log.appendLine(`[${this.brainName}] ERROR: ${errorMessage(err)}`);
+    if (err instanceof Error && err.stack) {
+      log.appendLine(err.stack);
     }
   }
 
@@ -180,19 +238,19 @@ export class BrainGraphPanel {
         content: message.content,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       this.panel.webview.postMessage({
         type: 'saveError',
         neuronId: message.neuronId,
-        message: msg,
+        message: errorMessage(err),
       });
     }
   }
 
   private getHtml(): string {
     const webview = this.panel.webview;
-    const mediaUri = vscode.Uri.joinPath(this.extensionUri, 'media');
+    const mediaUri = vscode.Uri.joinPath(this.extensionUri, 'dist', 'media');
     const forceGraphUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaUri, 'force-graph.min.js'));
+    const graphModelUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaUri, 'graph-model.js'));
     const nonce = getNonce();
     const canWriteJs = this.canWrite ? 'true' : 'false';
 
@@ -457,6 +515,26 @@ export class BrainGraphPanel {
       display: flex; align-items: center; justify-content: center;
     }
     #zoom-controls button:hover { background: rgba(60,60,60,0.9); color: #fff; }
+
+    /* Progressive loading */
+    #loading-status .status-text { display: flex; flex-direction: column; gap: 4px; max-width: 420px; }
+    .progress {
+      height: 3px; width: 100%;
+      background: rgba(127,127,127,0.25);
+      border-radius: 2px; overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%; width: 0;
+      background: var(--vscode-progressBar-background, #0e70c0);
+      transition: width 0.3s ease-out;
+    }
+    .status-btn {
+      background: transparent; border: none; cursor: pointer;
+      color: var(--vscode-textLink-foreground, #3794ff); font-size: 11px; padding: 2px 4px;
+    }
+    .status-btn:hover { text-decoration: underline; }
+    .popup-loading { display: flex; align-items: center; gap: 8px; color: #999; font-size: 12px; }
+    .popup-btn-left { margin-right: auto; }
   </style>
 </head>
 <body>
@@ -499,43 +577,64 @@ export class BrainGraphPanel {
     </div>
   </div>
 
-  <div id="loading-overlay">
-    <div class="spinner"></div>
-    <span>Loading brain data...</span>
+  <div id="loading-overlay" role="status" aria-live="polite">
+    <div class="spinner" id="loading-spinner"></div>
+    <span id="loading-text">Loading brain...</span>
+    <button class="popup-btn popup-btn-primary" id="loading-retry" hidden>Retry</button>
   </div>
 
-  <div id="loading-status">
-    <div class="spinner-small"></div>
-    <span id="loading-status-text">Loading...</span>
+  <div id="loading-status" role="status" aria-live="polite">
+    <div class="spinner-small" id="loading-status-spinner"></div>
+    <div class="status-text">
+      <span id="loading-status-text"></span>
+      <div class="progress" id="loading-progress"><div class="progress-fill" id="loading-progress-fill"></div></div>
+    </div>
+    <button class="status-btn" id="loading-status-retry" hidden>Retry</button>
+    <button class="status-btn" id="loading-status-close" title="Hide" hidden>&times;</button>
   </div>
 
   <script nonce="${nonce}" src="${forceGraphUri}"></script>
+  <script nonce="${nonce}" src="${graphModelUri}"></script>
   <script nonce="${nonce}">
   (function() {
     const vscode = acquireVsCodeApi();
     const BRAIN_CAN_WRITE = ${canWriteJs};
     let CAN_WRITE = BRAIN_CAN_WRITE;
     const sessionBanner = document.getElementById('session-banner');
+    const { GraphModel, fadeIn, withAlpha, nodeValue, forceLocalCharge, estimateView } = AiqbeeGraph;
+
+    // --- Drawing tunables ---
+    const NODE_REL_SIZE = 4;          // force-graph default: radius = sqrt(nodeVal) * this
+    const FIRST_STEP = 300;           // neurons in the first draw
+    const MIN_STEP = 150;             // neurons added per step after that
+    const STEPS_TO_FINISH = 20;       // larger queues take bigger steps, so a load never crawls
+    const STEP_INTERVAL_MS = 120;     // pause between steps, so the user sees the brain grow
+    const FADE_MS = 500;              // new neurons and synapses fade in over this
+    const FIT_DURATION_MS = 800;      // the one automatic fit, when loading ends, glides over this long
+    const SETTLE_MS = 2000;           // the simulation runs this long after each step
+    const CHARGE_RANGE = 500;         // neurons further apart than this do not repel each other
+    const LABEL_PX = 12;              // label size on screen
+    const UNPIN_LIMIT = 1000;         // above this, neurons stay pinned after loading
+    const HAIRLINE_LINKS = 1500;      // thinner synapses above this many
+    const NO_ARROW_LINKS = 3000;      // no arrowheads above this many
 
     // --- Theme detection ---
     function isDarkTheme() {
-      // VS Code sets body data attribute, or we can check computed background
       const bg = getComputedStyle(document.body).backgroundColor;
-      if (bg) {
-        const m = bg.match(/\\d+/g);
-        if (m && m.length >= 3) {
-          const lum = (parseInt(m[0]) * 299 + parseInt(m[1]) * 587 + parseInt(m[2]) * 114) / 1000;
-          return lum < 128;
-        }
+      const m = bg && bg.match(/\\d+/g);
+      if (m && m.length >= 3) {
+        const lum = (parseInt(m[0]) * 299 + parseInt(m[1]) * 587 + parseInt(m[2]) * 114) / 1000;
+        return lum < 128;
       }
-      return true; // default to dark
+      return true;
     }
     const dark = isDarkTheme();
 
-    // Theme-aware colors
     const theme = {
       bg:              dark ? '#1e1e1e' : '#ffffff',
-      linkDefault:     dark ? 'rgba(160,170,180,0.45)' : 'rgba(80,90,100,0.35)',
+      link:            dark ? '#a0aab4' : '#505a64',
+      linkAlpha:       dark ? 0.45 : 0.35,
+      linkAlphaFaint:  dark ? 0.22 : 0.18,
       linkHighlight:   dark ? 'rgba(144,202,249,0.7)' : 'rgba(30,120,220,0.6)',
       linkDimmed:      dark ? 'rgba(100,100,100,0.08)' : 'rgba(160,160,160,0.1)',
       nodeDimmed:      dark ? 'rgba(140,140,140,0.35)' : 'rgba(160,160,160,0.4)',
@@ -545,7 +644,10 @@ export class BrainGraphPanel {
       labelHighlight:  dark ? '#ffffff' : '#000000',
     };
 
-    // --- Color palette ---
+    // Built once: link colours are asked for on every frame.
+    const linkColorDefault = withAlpha(theme.link, theme.linkAlpha);
+    const linkColorFaint = withAlpha(theme.link, theme.linkAlphaFaint);
+
     const palette = [
       '#4FC3F7', '#AED581', '#FFB74D', '#CE93D8', '#F06292',
       '#4DD0E1', '#FFD54F', '#81C784', '#BA68C8', '#FF8A65',
@@ -563,24 +665,32 @@ export class BrainGraphPanel {
     }
 
     // --- State ---
-    let graphData = null;
+    const model = new GraphModel();
     let graphInstance = null;
+    let typeMap = {};
+    let totals = null;
+    let neuronLimit = Infinity;
+    let canExpand = false;
+    let loadFinished = false;       // the extension has sent everything it will send
+    let finalSummary = null;        // { loaded, total } from graphDone
+    let pumpTimer = null;
+    let userMoved = false;          // once the user pans or zooms, stop fitting automatically
+    let finalFitDone = false;
     let highlightedNode = null;
     let highlightedNeighbors = new Set();
-    const adjacencyMap = new Map();
+    let viewBounds = null;          // graph-space rectangle on screen, for culling labels
+    let linkWidth = 1.5;
     let currentPopupNode = null;
-    let pendingSave = null; // { neuronId, name, content, neuronTypeId }
-
-    // Progressive loading state
-    let allNeurons = [];
-    let allSynapses = [];
-    let allNeuronTypes = [];
-    let typeMap = {};
-    let loadingText = document.querySelector('#loading-overlay span');
+    let detailRequestId = 0;        // only the latest neuron opened is shown
+    let shownDetail = null;         // { neuronId, name, content } in the open popup
+    let pendingSave = null;
 
     // --- Elements ---
     const container = document.getElementById('graph-container');
     const loadingOverlay = document.getElementById('loading-overlay');
+    const loadingSpinner = document.getElementById('loading-spinner');
+    const loadingText = document.getElementById('loading-text');
+    const loadingRetry = document.getElementById('loading-retry');
     const legendBody = document.getElementById('legend-body');
     const legendToggle = document.getElementById('legend-toggle');
     const legendChevron = document.getElementById('legend-chevron');
@@ -591,9 +701,13 @@ export class BrainGraphPanel {
     const popupFooter = document.getElementById('node-popup-footer');
     const popupClose = document.getElementById('node-popup-close');
     const loadingStatus = document.getElementById('loading-status');
+    const loadingStatusSpinner = document.getElementById('loading-status-spinner');
     const loadingStatusText = document.getElementById('loading-status-text');
+    const loadingProgress = document.getElementById('loading-progress');
+    const loadingProgressFill = document.getElementById('loading-progress-fill');
+    const loadingStatusRetry = document.getElementById('loading-status-retry');
+    const loadingStatusClose = document.getElementById('loading-status-close');
 
-    // --- Resize observer: keep ForceGraph canvas in sync with container ---
     new ResizeObserver(() => {
       if (graphInstance && container) {
         graphInstance.width(container.clientWidth);
@@ -601,7 +715,11 @@ export class BrainGraphPanel {
       }
     }).observe(container);
 
-    // --- Legend toggle ---
+    // A wheel or a drag on the canvas means the user has chosen a view; stop fitting it.
+    container.addEventListener('wheel', () => { userMoved = true; }, { passive: true });
+    container.addEventListener('pointermove', (e) => { if (e.buttons) userMoved = true; });
+
+    // --- Legend ---
     let legendOpen = true;
     legendToggle.addEventListener('click', () => {
       legendOpen = !legendOpen;
@@ -610,10 +728,11 @@ export class BrainGraphPanel {
     });
     legendChevron.style.transform = 'rotate(90deg)';
 
-    // --- Popup close ---
+    // --- Popup ---
     function closePopup() {
       popupOverlay.classList.remove('visible');
       currentPopupNode = null;
+      shownDetail = null;
       pendingSave = null;
     }
     popupClose.addEventListener('click', closePopup);
@@ -626,84 +745,142 @@ export class BrainGraphPanel {
       if (graphInstance) graphInstance.zoomToFit(400, 40);
     });
     document.getElementById('btn-zoom-in').addEventListener('click', () => {
+      userMoved = true;
       if (graphInstance) graphInstance.zoom(graphInstance.zoom() * 1.4, 300);
     });
     document.getElementById('btn-zoom-out').addEventListener('click', () => {
+      userMoved = true;
       if (graphInstance) graphInstance.zoom(graphInstance.zoom() / 1.4, 300);
     });
 
-    // --- Escape HTML ---
+    // --- Retry ---
+    loadingRetry.addEventListener('click', () => {
+      loadingRetry.hidden = true;
+      loadingSpinner.style.display = '';
+      loadingText.textContent = 'Loading brain...';
+      vscode.postMessage({ type: 'retryLoad' });
+    });
+    loadingStatusRetry.addEventListener('click', () => {
+      loadFinished = false;
+      updateStatus();
+      vscode.postMessage({ type: 'retryLoad' });
+    });
+    loadingStatusClose.addEventListener('click', () => {
+      loadingStatus.style.display = 'none';
+    });
+
     function escHtml(s) {
       const d = document.createElement('div');
       d.textContent = s || '';
       return d.innerHTML;
     }
 
-    // --- Show popup ---
+    function formatCount(n) {
+      return Number(n).toLocaleString();
+    }
+
+    // --- Popup content ---
     function showNodePopup(node) {
       currentPopupNode = node;
-      popupTitle.textContent = node.label;
-      popupMeta.innerHTML = 'Type: <span class="type-badge">' + escHtml(node.typeName) + '</span>' +
-        ' &nbsp;|&nbsp; Connections: ' + node.connectionCount;
-
-      if (CAN_WRITE) {
-        showEditablePopup(node);
-      } else {
-        showReadOnlyPopup(node);
-      }
+      shownDetail = null;
+      pendingSave = null;
+      popupTitle.textContent = node.name;
+      renderPopupMeta(node);
+      popupBody.innerHTML = '<div class="popup-loading"><span class="spinner-small"></span> Loading content...</div>';
+      renderPopupFooter(node, false);
       popupOverlay.classList.add('visible');
+      detailRequestId++;
+      vscode.postMessage({ type: 'loadNeuron', neuronId: node.id, requestId: detailRequestId });
     }
 
-    function showReadOnlyPopup(node) {
-      popupBody.innerHTML = '<div class="popup-content-readonly">' +
-        escHtml(node.content || '(No content)') + '</div>';
-      popupFooter.innerHTML = '<button class="popup-btn popup-btn-secondary" id="popup-btn-close">Close</button>';
-      document.getElementById('popup-btn-close').addEventListener('click', closePopup);
+    function renderPopupMeta(node) {
+      const shown = model.drawnDegree(node.id);
+      const connections = shown < node.degree
+        ? formatCount(node.degree) + ' (' + formatCount(shown) + ' shown)'
+        : formatCount(node.degree);
+      popupMeta.innerHTML = 'Type: <span class="type-badge">' + escHtml(typeMap[node.typeId]?.name || 'Unknown') + '</span>' +
+        ' &nbsp;|&nbsp; Connections: ' + connections;
     }
 
-    function showEditablePopup(node) {
-      popupBody.innerHTML =
-        '<div class="popup-field">' +
-          '<label>Name</label>' +
-          '<input type="text" id="edit-name" value="' + escHtml(node.label) + '" />' +
-        '</div>' +
-        '<div class="popup-field">' +
-          '<label>Content</label>' +
-          '<textarea id="edit-content">' + escHtml(node.content || '') + '</textarea>' +
-        '</div>';
+    /** Whether the neuron has connections that are not drawn and the server can send them. */
+    function canShowMore(node) {
+      return canExpand && model.drawnDegree(node.id) < node.degree;
+    }
 
-      popupFooter.innerHTML =
-        '<button class="popup-btn popup-btn-secondary" id="popup-btn-cancel">Cancel</button>' +
-        '<button class="popup-btn popup-btn-primary" id="popup-btn-save">Save</button>';
-
-      document.getElementById('popup-btn-cancel').addEventListener('click', closePopup);
-      document.getElementById('popup-btn-save').addEventListener('click', () => {
-        const nameInput = document.getElementById('edit-name');
-        const contentInput = document.getElementById('edit-content');
-        const name = nameInput.value.trim();
-        const content = contentInput.value;
-
-        if (!name) {
-          nameInput.style.borderColor = '#f48771';
-          nameInput.focus();
-          return;
-        }
-
-        pendingSave = {
-          neuronId: node.id,
-          name: name,
-          content: content,
-          neuronTypeId: node.neuronTypeId,
-        };
-
-        vscode.postMessage({
-          type: 'saveNeuron',
-          neuronId: node.id,
-          name: name,
-          content: content,
-          neuronTypeId: node.neuronTypeId,
+    function renderPopupFooter(node, editable) {
+      let html = '';
+      if (canShowMore(node)) {
+        html += '<button class="popup-btn popup-btn-secondary popup-btn-left" id="popup-btn-expand">Show connected neurons</button>';
+      }
+      if (editable) {
+        html += '<button class="popup-btn popup-btn-secondary" id="popup-btn-cancel">Cancel</button>' +
+          '<button class="popup-btn popup-btn-primary" id="popup-btn-save">Save</button>';
+      } else {
+        html += '<button class="popup-btn popup-btn-secondary" id="popup-btn-close">Close</button>';
+      }
+      popupFooter.innerHTML = html;
+      const expandBtn = document.getElementById('popup-btn-expand');
+      if (expandBtn) {
+        expandBtn.addEventListener('click', () => {
+          expandBtn.disabled = true;
+          expandBtn.innerHTML = '<span class="spinner-small"></span> Loading...';
+          vscode.postMessage({ type: 'expandNeuron', neuronId: node.id });
         });
-      });
+      }
+      if (editable) {
+        document.getElementById('popup-btn-cancel').addEventListener('click', closePopup);
+        document.getElementById('popup-btn-save').addEventListener('click', () => saveNeuron(node));
+      } else {
+        document.getElementById('popup-btn-close').addEventListener('click', closePopup);
+      }
+    }
+
+    function showNodeDetail(node, name, content) {
+      shownDetail = { neuronId: node.id, name: name, content: content };
+      popupTitle.textContent = name;
+      if (CAN_WRITE) {
+        popupBody.innerHTML =
+          '<div class="popup-field">' +
+            '<label for="edit-name">Name</label>' +
+            '<input type="text" id="edit-name" value="' + escHtml(name) + '" />' +
+          '</div>' +
+          '<div class="popup-field">' +
+            '<label for="edit-content">Content</label>' +
+            '<textarea id="edit-content">' + escHtml(content) + '</textarea>' +
+          '</div>';
+      } else {
+        popupBody.innerHTML = '<div class="popup-content-readonly">' + escHtml(content || '(No content)') + '</div>';
+      }
+      renderPopupFooter(node, CAN_WRITE);
+    }
+
+    function showDetailError(node, message) {
+      popupBody.innerHTML = '<div class="popup-error"><span class="popup-error-msg">' + escHtml(message) + '</span>' +
+        '<span class="popup-error-actions"><button class="popup-btn popup-btn-primary" id="popup-btn-reload">Retry</button></span></div>';
+      document.getElementById('popup-btn-reload').addEventListener('click', () => showNodePopup(node));
+    }
+
+    function saveNeuron(node) {
+      const nameInput = document.getElementById('edit-name');
+      const contentInput = document.getElementById('edit-content');
+      const name = nameInput.value.trim();
+      if (!name) {
+        nameInput.style.borderColor = '#f48771';
+        nameInput.focus();
+        return;
+      }
+      pendingSave = { neuronId: node.id, name: name, content: contentInput.value, neuronTypeId: node.typeId };
+      vscode.postMessage(Object.assign({ type: 'saveNeuron' }, pendingSave));
+    }
+
+    /** An error in the popup that needs no retry. */
+    function showPopupNotice(message) {
+      const existing = popupBody.querySelector('.popup-error');
+      if (existing) existing.remove();
+      const errDiv = document.createElement('div');
+      errDiv.className = 'popup-error';
+      errDiv.innerHTML = '<span class="popup-error-msg">' + escHtml(message) + '</span>';
+      popupBody.appendChild(errDiv);
     }
 
     function showSavingState() {
@@ -714,7 +891,6 @@ export class BrainGraphPanel {
         saveBtn.innerHTML = '<span class="spinner-small"></span> Saving...';
       }
       if (cancelBtn) cancelBtn.disabled = true;
-      // Remove any existing error
       const existing = popupBody.querySelector('.popup-error');
       if (existing) existing.remove();
     }
@@ -728,7 +904,6 @@ export class BrainGraphPanel {
       }
       if (cancelBtn) cancelBtn.disabled = false;
 
-      // Remove any existing error
       const existing = popupBody.querySelector('.popup-error');
       if (existing) existing.remove();
 
@@ -743,248 +918,292 @@ export class BrainGraphPanel {
       popupBody.appendChild(errDiv);
 
       document.getElementById('popup-btn-retry').addEventListener('click', () => {
-        if (pendingSave) {
-          vscode.postMessage({
-            type: 'saveNeuron',
-            neuronId: pendingSave.neuronId,
-            name: pendingSave.name,
-            content: pendingSave.content,
-            neuronTypeId: pendingSave.neuronTypeId,
-          });
-        }
+        if (pendingSave) vscode.postMessage(Object.assign({ type: 'saveNeuron' }, pendingSave));
       });
-      document.getElementById('popup-btn-dismiss').addEventListener('click', () => {
-        errDiv.remove();
-      });
+      document.getElementById('popup-btn-dismiss').addEventListener('click', () => errDiv.remove());
     }
 
-    // --- Shared graph factory ---
-    function createGraph(el, nodes, links) {
-      const g = ForceGraph()(el)
+    // --- Graph ---
+    function createGraph() {
+      const g = ForceGraph()(container)
+        .width(container.clientWidth)
+        .height(container.clientHeight)
         .nodeId('id')
-        .nodeVal(node => Math.max(3, Math.sqrt(node.connectionCount + 1) * 4))
+        .nodeRelSize(NODE_REL_SIZE)
+        .nodeVal(node => nodeValue(node.degree))
+        // force-graph shows this as HTML, so it must be escaped.
+        .nodeLabel(node => escHtml(node.name))
+        .linkLabel(() => '')
         .nodeColor(node => {
           if (highlightedNode) {
             if (node === highlightedNode) return theme.nodeHighlight;
             if (highlightedNeighbors.has(node.id)) return theme.neighborHighlight;
             return theme.nodeDimmed;
           }
-          return getTypeColor(node.neuronTypeId);
+          return withAlpha(getTypeColor(node.typeId), fadeIn(node.bornAt, performance.now(), FADE_MS));
+        })
+        .onRenderFramePre(() => {
+          const w = container.clientWidth;
+          const h = container.clientHeight;
+          const a = g.screen2GraphCoords(0, 0);
+          const b = g.screen2GraphCoords(w, h);
+          viewBounds = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
         })
         .nodeCanvasObjectMode(() => 'after')
         .nodeCanvasObject((node, ctx, globalScale) => {
-          const fontSize = Math.max(10, 13 / globalScale);
-          let show = false;
-          if (node === highlightedNode || highlightedNeighbors.has(node.id)) show = true;
-          else if (globalScale > 1.5) show = true;
-          else if (node.connectionCount >= 5 && globalScale > 0.8) show = true;
-          if (!show) return;
-          if (fontSize / globalScale < 2) return;
+          const isFocus = node === highlightedNode || highlightedNeighbors.has(node.id);
+          if (!isFocus) {
+            if (globalScale <= 1.5 && !(node.degree >= 5 && globalScale > 0.8)) return;
+            if (highlightedNode) return;
+            if (viewBounds && (node.x < viewBounds.x0 || node.x > viewBounds.x1 || node.y < viewBounds.y0 || node.y > viewBounds.y1)) return;
+          }
+          // 12px on screen at any zoom (the canvas is in graph units, so divide by the scale).
+          const fontSize = LABEL_PX / globalScale;
+          const r = Math.sqrt(nodeValue(node.degree)) * NODE_REL_SIZE;
           ctx.font = fontSize + 'px Sans-Serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          const r = Math.max(3, Math.sqrt(node.connectionCount + 1) * 4);
-          ctx.fillStyle = node === highlightedNode ? theme.labelHighlight : theme.labelDefault;
-          ctx.fillText(node.label, node.x, node.y + r + fontSize * 0.8);
+          const color = node === highlightedNode ? theme.labelHighlight : theme.labelDefault;
+          ctx.fillStyle = isFocus ? color : withAlpha(color, fadeIn(node.bornAt, performance.now(), FADE_MS));
+          ctx.fillText(node.name, node.x, node.y + r + fontSize * 0.8);
         })
         .linkColor(link => {
           if (highlightedNode) {
-            const s = typeof link.source === 'object' ? link.source.id : link.source;
-            const t = typeof link.target === 'object' ? link.target.id : link.target;
-            if (s === highlightedNode.id || t === highlightedNode.id) return theme.linkHighlight;
-            return theme.linkDimmed;
+            const ends = model.linkEnds(link);
+            return ends[0] === highlightedNode.id || ends[1] === highlightedNode.id ? theme.linkHighlight : theme.linkDimmed;
           }
-          return theme.linkDefault;
+          const faint = model.links.length > HAIRLINE_LINKS;
+          const fade = fadeIn(link.bornAt, performance.now(), FADE_MS);
+          if (fade >= 1) return faint ? linkColorFaint : linkColorDefault;
+          return withAlpha(theme.link, (faint ? theme.linkAlphaFaint : theme.linkAlpha) * fade);
         })
-        .linkWidth(1.5)
+        .linkWidth(() => linkWidth)
         .linkDirectionalArrowLength(4)
         .linkDirectionalArrowRelPos(1)
         .backgroundColor(theme.bg)
+        // Strong friction and a short cool-down: new neurons glide into place, nothing flies.
+        .d3VelocityDecay(0.55)
+        .cooldownTime(SETTLE_MS)
         .onNodeHover(node => {
           highlightedNode = node || null;
-          highlightedNeighbors = new Set();
-          if (node) {
-            const n = adjacencyMap.get(node.id);
-            if (n) highlightedNeighbors = n;
-          }
-          el.style.cursor = node ? 'pointer' : 'default';
+          highlightedNeighbors = node ? new Set(model.neighboursOf(node.id)) : new Set();
+          container.style.cursor = node ? 'pointer' : 'default';
         })
+        .onNodeDrag(() => { userMoved = true; })
         .onNodeClick(node => { showNodePopup(node); })
-        .graphData({ nodes, links });
+        .onEngineStop(() => fitWhenLoaded());
 
-      g.d3Force('charge')?.strength(-200);
+      // Repulsion is worked out only for neurons that can move, so pinned ones cost little.
+      g.d3Force('charge', forceLocalCharge(-200, 0.9, 1, CHARGE_RANGE));
+      // Pinned neurons hold the layout in place; a centring force would only drag new ones sideways.
+      g.d3Force('center', null);
       g.d3Force('link')?.distance(80);
       return g;
     }
 
-    // --- Build adjacency map ---
-    function buildAdjacency(synapses) {
-      adjacencyMap.clear();
-      for (const s of synapses) {
-        if (!adjacencyMap.has(s.sourceNeuronId)) adjacencyMap.set(s.sourceNeuronId, new Set());
-        if (!adjacencyMap.has(s.targetNeuronId)) adjacencyMap.set(s.targetNeuronId, new Set());
-        adjacencyMap.get(s.sourceNeuronId).add(s.targetNeuronId);
-        adjacencyMap.get(s.targetNeuronId).add(s.sourceNeuronId);
+    /**
+     * The first view is sized for every neuron that will load, so the camera stays still while
+     * the brain grows into it.
+     */
+    function setInitialView() {
+      const target = Math.min(totals ? totals.neurons : model.nodes.length, neuronLimit);
+      const view = estimateView(model.nodes, target, container.clientWidth, container.clientHeight);
+      if (!view) return;
+      graphInstance.centerAt(view.x, view.y);
+      graphInstance.zoom(view.k);
+    }
+
+    /** One gentle fit once everything has loaded and settled, unless the user has chosen a view. */
+    function fitWhenLoaded() {
+      if (!graphInstance || userMoved || finalFitDone || !loadFinished || model.pending > 0) return;
+      finalFitDone = true;
+      graphInstance.zoomToFit(FIT_DURATION_MS, 40);
+    }
+
+    function applyLinkStyle() {
+      const count = model.links.length;
+      linkWidth = count > HAIRLINE_LINKS ? 0.6 : 1.5;
+      graphInstance.linkDirectionalArrowLength(count > NO_ARROW_LINKS ? 0 : 4);
+    }
+
+    function stepSize() {
+      if (!graphInstance) return FIRST_STEP;
+      return Math.max(MIN_STEP, Math.ceil(model.pending / STEPS_TO_FINISH));
+    }
+
+    /** Adds the next step of neurons, then schedules the one after. */
+    function pump() {
+      pumpTimer = null;
+      const first = !graphInstance;
+      const added = model.step(stepSize(), performance.now());
+      if (added.nodes.length === 0 && added.links.length === 0) {
+        afterQueueDrained();
+        return;
+      }
+      if (first) {
+        graphInstance = createGraph();
+      }
+      // Ticks run before the step is shown, so neurons appear close to where they settle.
+      graphInstance
+        .warmupTicks(first ? 100 : model.nodes.length > UNPIN_LIMIT ? 25 : 50)
+        .graphData({ nodes: model.nodes, links: model.links });
+      applyLinkStyle();
+      if (first) {
+        setInitialView();
+        loadingOverlay.style.display = 'none';
+      }
+      updateStatus();
+      if (model.pending > 0) {
+        pumpTimer = setTimeout(pump, STEP_INTERVAL_MS);
+      } else {
+        afterQueueDrained();
       }
     }
 
-    // --- Render graph ---
-    function renderGraph(data) {
-      graphData = data;
-      const { neurons, neuronTypes, synapses, counts } = data;
-
-      document.getElementById('stat-neurons').textContent = counts.neurons;
-      document.getElementById('stat-types').textContent = counts.neuronTypes;
-      document.getElementById('stat-synapses').textContent = counts.synapses;
-
-      const typeMap = {};
-      for (const t of neuronTypes) {
-        typeMap[t.id] = t;
-        getTypeColor(t.id);
+    function schedulePump() {
+      if (!pumpTimer && model.pending > 0) {
+        pumpTimer = setTimeout(pump, graphInstance ? STEP_INTERVAL_MS : 0);
       }
+    }
 
-      legendBody.innerHTML = neuronTypes.map(t =>
+    function afterQueueDrained() {
+      if (!loadFinished) return;
+      if (model.nodes.length <= UNPIN_LIMIT) {
+        model.unpinAll(); // small graphs keep live physics when dragged
+      }
+      // Normally the simulation stopping triggers the fit; this covers it having stopped already.
+      setTimeout(fitWhenLoaded, SETTLE_MS + 100);
+      if (model.nodes.length === 0) {
+        loadingSpinner.style.display = 'none';
+        loadingText.textContent = 'This brain has no neurons to show.';
+        loadingOverlay.style.display = 'flex';
+      }
+      updateStatus();
+    }
+
+    function updateStatus(errorMessage) {
+      if (!graphInstance) return;
+      const total = finalSummary ? finalSummary.total : totals ? totals.neurons : model.nodes.length;
+      const target = Math.min(total, finalSummary ? finalSummary.loaded : neuronLimit);
+      const drawing = !loadFinished || model.pending > 0;
+      loadingStatusRetry.hidden = !errorMessage;
+      loadingStatusClose.hidden = drawing || !!errorMessage;
+      loadingStatusSpinner.style.display = drawing && !errorMessage ? '' : 'none';
+      loadingProgress.style.display = drawing && !errorMessage ? '' : 'none';
+      loadingProgressFill.style.width = (target > 0 ? Math.min(100, (model.nodes.length / target) * 100) : 100) + '%';
+
+      let text;
+      if (errorMessage) {
+        text = 'Showing ' + formatCount(model.nodes.length) + ' of ' + formatCount(total) + ' neurons. Loading more failed: ' + errorMessage;
+      } else if (drawing) {
+        text = 'Drawing ' + formatCount(model.nodes.length) + ' of ' + formatCount(total) + ' neurons...';
+      } else if (model.nodes.length < total) {
+        text = 'Showing ' + formatCount(model.nodes.length) + ' of ' + formatCount(total) + ' neurons, most connected first.' +
+          (canExpand ? ' Open a neuron to show its connections.' : '');
+      } else {
+        loadingStatus.style.display = 'none';
+        return;
+      }
+      loadingStatusText.textContent = text;
+      loadingStatus.style.display = 'flex';
+    }
+
+    function renderLegend(types) {
+      legendBody.innerHTML = types.map(t =>
         '<div class="legend-item">' +
           '<span class="legend-swatch" style="background:' + getTypeColor(t.id) + '"></span>' +
           '<span>' + escHtml(t.name) + '</span>' +
         '</div>'
       ).join('');
-
-      buildAdjacency(synapses);
-
-      const nodes = neurons.map(n => ({
-        id: n.id,
-        label: n.name,
-        content: n.content || '',
-        neuronTypeId: n.neuronTypeId,
-        typeName: typeMap[n.neuronTypeId]?.name || 'Unknown',
-        connectionCount: (adjacencyMap.get(n.id)?.size || 0),
-      }));
-
-      const nodeIds = new Set(neurons.map(n => n.id));
-      const links = synapses
-        .filter(s => nodeIds.has(s.sourceNeuronId) && nodeIds.has(s.targetNeuronId))
-        .map(s => ({
-          source: s.sourceNeuronId,
-          target: s.targetNeuronId,
-          description: s.linkDescription || '',
-        }));
-
-      if (graphInstance) { graphInstance._destructor?.(); }
-
-      graphInstance = createGraph(container, nodes, links);
-
-      setTimeout(() => {
-        if (graphInstance) graphInstance.zoomToFit(400, 40);
-      }, 1500);
-
-      loadingOverlay.style.display = 'none';
     }
 
-    // --- Progressive graph rendering ---
-    function renderProgressiveGraph() {
-      const nodeIds = new Set(allNeurons.map(n => n.id));
-      buildAdjacency(allSynapses);
-
-      const nodes = allNeurons.map(n => ({
-        id: n.id,
-        label: n.name,
-        content: n.content || '',
-        neuronTypeId: n.neuronTypeId,
-        typeName: typeMap[n.neuronTypeId]?.name || 'Unknown',
-        connectionCount: (adjacencyMap.get(n.id)?.size || 0),
-      }));
-
-      const links = allSynapses
-        .filter(s => nodeIds.has(s.sourceNeuronId) && nodeIds.has(s.targetNeuronId))
-        .map(s => ({
-          source: s.sourceNeuronId,
-          target: s.targetNeuronId,
-          description: s.linkDescription || '',
-        }));
-
-      if (!graphInstance && nodes.length > 0) {
-        // First render — create the graph
-        graphInstance = createGraph(container, nodes, links);
-      } else if (graphInstance) {
-        // Update existing graph with new data
-        graphInstance.graphData({ nodes, links });
-      }
+    /** Redraws one frame; force-graph pauses drawing while nothing moves. */
+    function redraw() {
+      if (graphInstance) graphInstance.zoom(graphInstance.zoom());
     }
 
     // --- Messages from extension ---
     window.addEventListener('message', (event) => {
       const msg = event.data;
       switch (msg.type) {
-        case 'graphData':
-          renderGraph(msg.data);
+        case 'graphProgress':
+          loadingText.textContent = msg.message;
           break;
-        case 'graphCounts':
-          document.getElementById('stat-neurons').textContent = msg.counts.neurons;
-          document.getElementById('stat-types').textContent = msg.counts.neuronTypes;
-          document.getElementById('stat-synapses').textContent = msg.counts.synapses;
-          if (loadingText) loadingText.textContent = 'Loading neuron types...';
-          break;
-        case 'graphNeuronTypes':
-          allNeuronTypes = msg.neuronTypes;
+        case 'graphMeta':
+          totals = msg.totals;
+          neuronLimit = msg.limit;
+          canExpand = msg.canExpand;
           typeMap = {};
-          for (const t of allNeuronTypes) {
+          for (const t of msg.types) {
             typeMap[t.id] = t;
             getTypeColor(t.id);
           }
-          legendBody.innerHTML = allNeuronTypes.map(t =>
-            '<div class="legend-item">' +
-              '<span class="legend-swatch" style="background:' + getTypeColor(t.id) + '"></span>' +
-              '<span>' + escHtml(t.name) + '</span>' +
-            '</div>'
-          ).join('');
-          if (loadingText) loadingText.textContent = 'Loading neurons...';
+          renderLegend(msg.types);
+          document.getElementById('stat-neurons').textContent = formatCount(msg.totals.neurons);
+          document.getElementById('stat-types').textContent = formatCount(msg.totals.neuronTypes);
+          document.getElementById('stat-synapses').textContent = formatCount(msg.totals.synapses);
+          loadingText.textContent = 'Drawing brain...';
           break;
-        case 'graphNeuronsPage':
-          allNeurons.push(...msg.neurons);
-          // Switch from full overlay to compact status bar so graph is visible
-          loadingOverlay.style.display = 'none';
-          loadingStatus.style.display = 'flex';
-          loadingStatusText.textContent = 'Loading neurons... (' + allNeurons.length + ')';
-          renderProgressiveGraph();
+        case 'graphBatch':
+          model.enqueue(msg.nodes, msg.links);
+          schedulePump();
           break;
-        case 'graphSynapsesPage':
-          allSynapses.push(...msg.synapses);
-          loadingStatusText.textContent = 'Loading synapses... (' + allSynapses.length + ')';
-          renderProgressiveGraph();
+        case 'graphDone':
+          loadFinished = true;
+          finalSummary = { loaded: msg.loaded, total: msg.total };
+          if (model.pending === 0) afterQueueDrained();
           break;
-        case 'graphComplete':
-          loadingOverlay.style.display = 'none';
-          loadingStatus.style.display = 'none';
-          renderProgressiveGraph();
-          setTimeout(() => {
-            if (graphInstance) graphInstance.zoomToFit(400, 40);
-          }, 500);
-          break;
-        case 'loading':
-          loadingOverlay.style.display = msg.loading ? 'flex' : 'none';
-          if (msg.loading && loadingText) loadingText.textContent = 'Loading brain data...';
+        case 'graphBackgroundError':
+          loadFinished = true;
+          updateStatus(msg.message);
           break;
         case 'error':
-          loadingOverlay.innerHTML = '<span style="color:#f48771">' + escHtml(msg.message) + '</span>';
+          if (graphInstance) {
+            updateStatus(msg.message);
+          } else {
+            loadingSpinner.style.display = 'none';
+            loadingText.innerHTML = '<span style="color:#f48771">' + escHtml(msg.message) + '</span>';
+            loadingRetry.hidden = false;
+            loadingOverlay.style.display = 'flex';
+          }
           break;
+        case 'neuronDetail':
+          if (msg.requestId === detailRequestId && currentPopupNode && currentPopupNode.id === msg.neuronId) {
+            showNodeDetail(currentPopupNode, msg.name, msg.content);
+          }
+          break;
+        case 'neuronDetailError':
+          if (msg.requestId === detailRequestId && currentPopupNode && currentPopupNode.id === msg.neuronId) {
+            showDetailError(currentPopupNode, msg.message);
+          }
+          break;
+        case 'expandResult': {
+          const node = model.get(msg.neuronId);
+          if (currentPopupNode && currentPopupNode.id === msg.neuronId) closePopup();
+          if (node && graphInstance) {
+            userMoved = true; // keep the view on this neuron while its neighbours arrive
+            graphInstance.centerAt(node.x, node.y, 600);
+            if (graphInstance.zoom() < 1.5) graphInstance.zoom(1.5, 600);
+          }
+          break;
+        }
+        case 'expandError': {
+          const btn = document.getElementById('popup-btn-expand');
+          if (btn && currentPopupNode && currentPopupNode.id === msg.neuronId) {
+            btn.disabled = false;
+            btn.textContent = 'Show connected neurons';
+            showPopupNotice(msg.message);
+          }
+          break;
+        }
         case 'savingNeuron':
           if (msg.saving) showSavingState();
           break;
-        case 'neuronSaved': {
-          // Update graph node in-place
-          const gd = graphInstance?.graphData();
-          if (gd) {
-            const n = gd.nodes.find(n => n.id === msg.neuronId);
-            if (n) {
-              n.label = msg.name;
-              n.content = msg.content;
-              graphInstance.graphData(gd); // re-render
-            }
-          }
+        case 'neuronSaved':
+          model.rename(msg.neuronId, msg.name);
+          redraw();
           closePopup();
           break;
-        }
         case 'saveError':
           showSaveError(msg.message);
           break;
@@ -992,8 +1211,16 @@ export class BrainGraphPanel {
           CAN_WRITE = false;
           sessionBanner.textContent = msg.message;
           sessionBanner.classList.add('visible');
-          if (currentPopupNode && popupOverlay.classList.contains('visible')) {
-            showNodePopup(currentPopupNode);
+          // An open neuron turns read-only, keeping any unsaved text on screen. One still
+          // loading shows read-only when it arrives.
+          if (currentPopupNode && shownDetail && shownDetail.neuronId === currentPopupNode.id) {
+            const nameInput = document.getElementById('edit-name');
+            const contentInput = document.getElementById('edit-content');
+            showNodeDetail(
+              currentPopupNode,
+              nameInput ? nameInput.value : shownDetail.name,
+              contentInput ? contentInput.value : shownDetail.content,
+            );
           }
           break;
         case 'sessionRestored':
@@ -1018,6 +1245,10 @@ function getNonce(): string {
     text += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return text;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function escapeHtml(s: string): string {
