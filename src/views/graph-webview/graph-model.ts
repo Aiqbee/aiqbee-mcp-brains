@@ -139,6 +139,8 @@ export class GraphModel {
   private readonly known = new Map<string, Set<string>>();
   /** Neighbours through drawn links, for highlighting. */
   private readonly drawn = new Map<string, Set<string>>();
+  /** Drawn links per neuron, counting parallel links, to compare with its degree. */
+  private readonly drawnLinks = new Map<string, number>();
 
   /** Neurons waiting to be added. */
   get pending(): number {
@@ -158,9 +160,9 @@ export class GraphModel {
     return this.drawn.get(id) ?? EMPTY;
   }
 
-  /** Links on screen that touch a neuron. */
+  /** Links on screen that touch a neuron, counting parallel links. */
   drawnDegree(id: string): number {
-    return this.drawn.get(id)?.size ?? 0;
+    return this.drawnLinks.get(id) ?? 0;
   }
 
   /** Queues neurons and links; repeats of anything already queued or drawn are ignored. */
@@ -203,6 +205,8 @@ export class GraphModel {
         this.links.push(drawnLink);
         this.linkIds.add(link.id);
         addEdge(this.drawn, link.source, link.target);
+        this.drawnLinks.set(link.source, (this.drawnLinks.get(link.source) ?? 0) + 1);
+        this.drawnLinks.set(link.target, (this.drawnLinks.get(link.target) ?? 0) + 1);
         newLinks.push(drawnLink);
       } else {
         stillWaiting.push(link);

@@ -54,6 +54,9 @@ export type SessionCall = <T>(fn: () => Promise<T>) => Promise<T>;
 
 type Mode = 'graph' | 'legacy';
 
+/** The server has no `/graph/pages`: its first page answered 404 or 405. */
+class PagesUnsupportedError extends Error {}
+
 class GraphChangedError extends Error {
   constructor() {
     super('The brain changed while it was loading.');
@@ -157,7 +160,7 @@ export class BrainGraphLoader {
       if (err instanceof GraphChangedError) {
         // The brain changed part-way; start again once. Merging by id drops repeats.
         await this.followPages();
-      } else if (isUnsupported(err)) {
+      } else if (err instanceof PagesUnsupportedError) {
         // No /graph/pages on this server yet: /graph alone gives up to 2,000 neurons.
         const graph = await this.call(() => this.neurons.getGraph(this.brainId, {
           limit: Math.min(GRAPH_LIMIT_MAX, this.maxNeurons),
@@ -177,6 +180,8 @@ export class BrainGraphLoader {
         page = await this.call(() => this.neurons.getGraphPage(this.brainId, PAGE_SIZE, cursor));
       } catch (err) {
         if (cursor && err instanceof ApiRequestError && err.status === 409) throw new GraphChangedError();
+        // Only the first page can show the endpoint is missing; a 404 later means the brain is gone.
+        if (!cursor && isUnsupported(err)) throw new PagesUnsupportedError();
         throw err;
       }
       if (this.cancelled) return;

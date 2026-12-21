@@ -134,6 +134,20 @@ describe('BrainGraphLoader', () => {
     expect(sink.done).toHaveBeenCalledWith({ loaded: 4, total: 3000 });
   });
 
+  it('reports a 404 on a later page instead of treating pages as unsupported', async () => {
+    service.getGraph.mockResolvedValueOnce(graph([node(0)], [], 3, true));
+    service.getGraphPage
+      .mockResolvedValueOnce(page([node(0), node(1)], [], 'c1'))
+      .mockRejectedValueOnce(apiError(404));
+    const l = loader();
+
+    await l.load();
+    await l.loadMore();
+
+    expect(service.getGraph).toHaveBeenCalledTimes(1);
+    expect(sink.backgroundError).toHaveBeenCalledWith('Request failed: 404');
+  });
+
   it('starts the pages again once when the brain changes part-way', async () => {
     service.getGraph.mockResolvedValueOnce(graph([node(0)], [], 3, true));
     service.getGraphPage

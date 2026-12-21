@@ -1117,6 +1117,11 @@ export class BrainGraphPanel {
       ).join('');
     }
 
+    /** Whether the popup is showing this neuron. */
+    function isOpen(neuronId) {
+      return !!currentPopupNode && currentPopupNode.id === neuronId;
+    }
+
     /** Redraws one frame; force-graph pauses drawing while nothing moves. */
     function redraw() {
       if (graphInstance) graphInstance.zoom(graphInstance.zoom());
@@ -1168,6 +1173,10 @@ export class BrainGraphPanel {
           }
           break;
         case 'neuronDetail':
+          if (model.get(msg.neuronId) && model.get(msg.neuronId).name !== msg.name) {
+            model.rename(msg.neuronId, msg.name); // renamed elsewhere since the graph loaded
+            redraw();
+          }
           if (msg.requestId === detailRequestId && currentPopupNode && currentPopupNode.id === msg.neuronId) {
             showNodeDetail(currentPopupNode, msg.name, msg.content);
           }
@@ -1179,7 +1188,15 @@ export class BrainGraphPanel {
           break;
         case 'expandResult': {
           const node = model.get(msg.neuronId);
-          if (currentPopupNode && currentPopupNode.id === msg.neuronId) closePopup();
+          const open = currentPopupNode && currentPopupNode.id === msg.neuronId;
+          if (msg.added === 0) {
+            // The degree can count links that are never drawn (self-links), so nothing may be new.
+            const btn = document.getElementById('popup-btn-expand');
+            if (open && btn) btn.remove();
+            if (open) showPopupNotice("All of this neuron's connections are already shown.");
+            break;
+          }
+          if (open) closePopup();
           if (node && graphInstance) {
             userMoved = true; // keep the view on this neuron while its neighbours arrive
             graphInstance.centerAt(node.x, node.y, 600);
@@ -1197,15 +1214,15 @@ export class BrainGraphPanel {
           break;
         }
         case 'savingNeuron':
-          if (msg.saving) showSavingState();
+          if (msg.saving && isOpen(msg.neuronId)) showSavingState();
           break;
         case 'neuronSaved':
           model.rename(msg.neuronId, msg.name);
           redraw();
-          closePopup();
+          if (isOpen(msg.neuronId)) closePopup();
           break;
         case 'saveError':
-          showSaveError(msg.message);
+          if (isOpen(msg.neuronId)) showSaveError(msg.message);
           break;
         case 'sessionEnded':
           CAN_WRITE = false;

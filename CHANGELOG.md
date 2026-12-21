@@ -6,7 +6,7 @@ All notable changes to **Aiqbee MCP Brains** will be documented in this file.
 
 ### Changed
 
-- **Large brains draw progressively.** The brain graph shows its 300 most connected neurons within moments, then grows outward as the rest load, up to 5,000 neurons. A spinner shows until the first draw, and a progress bar while the rest loads.
+- **Large brains draw progressively.** The brain graph shows its 300 most connected neurons within moments, then grows outward as the rest load: up to 5,000 neurons, or 2,000 until the Aiqbee API releases paged graph loading. A spinner shows until the first draw, and a progress bar while the rest loads.
 - **Smooth drawing.** Neurons already on screen stay where they are while more are added. New neurons start next to the neurons they link to and fade in, and the view stays still while the brain grows instead of jumping on every update.
 - Neuron content is loaded when you open a neuron, not for the whole brain up front, so editing always starts from the latest saved content.
 - For brains larger than the graph shows, opening a neuron offers **Show connected neurons** to add its neighbours.

@@ -129,6 +129,15 @@ describe('GraphModel', () => {
     expect(model.drawnDegree('a')).toBe(2);
   });
 
+  it('counts parallel links in the drawn degree but not in the neighbours', () => {
+    const model = new GraphModel();
+    model.enqueue([node('a'), node('b')], [link('a', 'b'), { id: 'a-b-2', source: 'b', target: 'a' }]);
+    model.step(2, 0);
+
+    expect(model.drawnDegree('a')).toBe(2);
+    expect([...model.neighboursOf('a')]).toEqual(['b']);
+  });
+
   it('reads link ends before and after force-graph resolves them', () => {
     const model = new GraphModel();
     model.enqueue([node('a'), node('b')], [link('a', 'b')]);
