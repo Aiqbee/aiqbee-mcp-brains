@@ -306,12 +306,20 @@
     "test:all": "vitest run && cd webview-ui && npx vitest run"
   },
   "devDependencies": {
+    "@types/d3-quadtree": "^3.0.6",
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
-    "@vitest/coverage-v8": "^4.1.0",
-    "@vscode/vsce": "^3.0.0",
-    "esbuild": "^0.27.4",
+    "@vitest/coverage-v8": "^4.1.12",
+    "@vscode/vsce": "^4.1.1",
+    "d3-quadtree": "^3.0.2",
+    "esbuild": "^0.28.2",
+    "force-graph": "^1.52.1",
     "typescript": "^5.7.0",
-    "vitest": "^4.1.0"
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.8"
+    }
   }
 }

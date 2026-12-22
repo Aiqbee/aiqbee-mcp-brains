@@ -2,6 +2,24 @@
 
 All notable changes to **Aiqbee MCP Brains** will be documented in this file.
 
+## [0.3.2] - 2026-12-22
+
+### Changed
+
+- **Large brains draw progressively.** The brain graph shows its 300 most connected neurons within moments, then grows outward as the rest load: up to 5,000 neurons, or 2,000 until the Aiqbee API releases paged graph loading. A spinner shows until the first draw, and a progress bar while the rest loads.
+- **Smooth drawing.** Neurons already on screen stay where they are while more are added. New neurons start next to the neurons they link to and fade in, and the view stays still while the brain grows instead of jumping on every update.
+- Neuron content is loaded when you open a neuron, not for the whole brain up front, so editing always starts from the latest saved content.
+- For brains larger than the graph shows, opening a neuron offers **Show connected neurons** to add its neighbours, on Aiqbee Cloud and Hive Servers.
+- On Aiqbee Cloud the graph loads from the same endpoints as the web Brain Explorer. Hive Servers keep using the neuron and synapse lists.
+- If a brain changes while its graph loads, the graph says so and suggests reopening it to see the latest.
+- Neuron labels stay a readable size at any zoom, instead of growing very large when zoomed in.
+- Hovering a neuron shows its name.
+
+### Security
+
+- Updated dependencies to clear all `npm audit` findings, including `@vscode/vsce` 4 and `esbuild` 0.28.
+- `force-graph` (1.52.1) is now an npm dependency instead of a copied file, so audits and updates see it.
+
 ## [0.3.1] - 2026-11-21
 
 ### Fixed
