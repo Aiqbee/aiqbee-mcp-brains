@@ -28,6 +28,8 @@ export class BrainGraphPanel {
   private loader: BrainGraphLoader | undefined;
   /** True once the first view has been sent, so a retry only loads what is missing. */
   private firstViewSent = false;
+  /** Set once the server answers `/neurons/{id}`; from then on its 404 means the neuron is gone. */
+  private neuronDetailSupported = false;
 
   private constructor(
     panel: vscode.WebviewPanel,
@@ -200,6 +202,7 @@ export class BrainGraphPanel {
         name: neuron.name,
         content: neuron.content ?? '',
         typeId: neuron.neuronTypeId,
+        typeName: neuron.neuronTypeName,
       });
     } catch (err) {
       this.panel.webview.postMessage({
@@ -213,15 +216,18 @@ export class BrainGraphPanel {
 
   /**
    * The latest copy of a neuron. A Hive Server without `/neurons/{id}` falls back to the copy
-   * downloaded with the graph, as the graph did before content was fetched on demand.
+   * downloaded with the graph, as the graph did before content was fetched on demand. Once the
+   * server has answered `/neurons/{id}`, a 404 means the neuron was deleted and is reported.
    */
   private async fetchNeuron(neuronId: string): Promise<NeuronDto> {
     try {
-      return await this.session.call(() => this.neuronService.getNeuron(neuronId));
+      const neuron = await this.session.call(() => this.neuronService.getNeuron(neuronId));
+      this.neuronDetailSupported = true;
+      return neuron;
     } catch (err) {
       const cached = this.loader?.cachedNeuron(neuronId);
       const unsupported = err instanceof ApiRequestError && (err.status === 404 || err.status === 405);
-      if (cached && unsupported) return cached;
+      if (cached && unsupported && !this.neuronDetailSupported) return cached;
       throw err;
     }
   }
@@ -1076,6 +1082,7 @@ export class BrainGraphPanel {
         .warmupTicks(first ? 100 : model.nodes.length > UNPIN_LIMIT ? 25 : 50)
         .graphData({ nodes: model.nodes, links: model.links });
       applyLinkStyle();
+      if (currentPopupNode) renderPopupMeta(currentPopupNode); // its shown connections may have grown
       if (first) {
         setInitialView();
         loadingOverlay.style.display = 'none';
@@ -1215,6 +1222,9 @@ export class BrainGraphPanel {
             model.rename(msg.neuronId, msg.name);
             if (msg.typeId) node.typeId = msg.typeId;
             redraw();
+          }
+          if (msg.typeId && !typeMap[msg.typeId] && msg.typeName) {
+            typeMap[msg.typeId] = { id: msg.typeId, name: msg.typeName }; // a type added since loading
           }
           if (isOpen(msg.neuronId)) {
             renderPopupMeta(currentPopupNode);

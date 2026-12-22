@@ -192,7 +192,7 @@ describe('BrainGraphPanel', () => {
       await panel.webview.receive({ type: 'loadNeuron', neuronId: 'n1', requestId: 7 });
 
       expect(posted(panel, 'neuronDetail')).toEqual([
-        { type: 'neuronDetail', requestId: 7, neuronId: 'n1', name: 'One', content: 'Body', typeId: 't1' },
+        { type: 'neuronDetail', requestId: 7, neuronId: 'n1', name: 'One', content: 'Body', typeId: 't1', typeName: undefined },
       ]);
     });
 
@@ -208,6 +208,29 @@ describe('BrainGraphPanel', () => {
       await panel.webview.receive({ type: 'loadNeuron', neuronId: 'a', requestId: 1 });
 
       expect(posted(panel, 'neuronDetail')).toEqual([expect.objectContaining({ neuronId: 'a', content: 'Cached' })]);
+    });
+
+    it('reports a deleted neuron instead of its downloaded copy once the Hive Server has answered /neurons/{id}', async () => {
+      routeFetch({
+        '/graph': () => jsonResponse({ detail: 'Not Found' }, 404),
+        '/api/neurons/a': () => jsonResponse({ id: 'a', name: 'A', content: 'Live', brainId: 'same-id', neuronTypeId: 't1' }),
+        '/api/neurons/b': () => jsonResponse({ detail: 'Not Found' }, 404),
+        '/api/neurons?': () => jsonResponse({
+          records: [
+            { id: 'a', name: 'A', content: 'Cached', brainId: 'same-id', neuronTypeId: 't1' },
+            { id: 'b', name: 'B', content: 'Deleted since', brainId: 'same-id', neuronTypeId: 't1' },
+          ],
+          totalRecords: 2, page: 1, totalPages: 1,
+        }),
+      });
+      const panel = open('hive-1');
+      await panel.webview.receive({ type: 'ready' });
+
+      await panel.webview.receive({ type: 'loadNeuron', neuronId: 'a', requestId: 1 });
+      await panel.webview.receive({ type: 'loadNeuron', neuronId: 'b', requestId: 2 });
+
+      expect(posted(panel, 'neuronDetail')).toEqual([expect.objectContaining({ neuronId: 'a', content: 'Live' })]);
+      expect(posted(panel, 'neuronDetailError')).toEqual([expect.objectContaining({ neuronId: 'b', requestId: 2 })]);
     });
 
     it('does not show content read under a sign-in that has since changed', async () => {
