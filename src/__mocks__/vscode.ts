@@ -13,11 +13,10 @@ export const workspace = {
 
 export const Uri = {
   file: (path: string) => ({ fsPath: path, scheme: 'file', path }),
-  joinPath: (base: any, ...segments: string[]) => ({
-    fsPath: [base.fsPath, ...segments].join('/'),
-    scheme: 'file',
-    path: [base.path, ...segments].join('/'),
-  }),
+  joinPath: (base: any, ...segments: string[]) => {
+    const path = [base.path, ...segments].join('/');
+    return { fsPath: [base.fsPath, ...segments].join('/'), scheme: 'file', path, toString: () => path };
+  },
   parse: (value: string) => {
     const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(value)?.[1]?.toLowerCase() ?? 'file';
     return { fsPath: value, scheme, path: value, toString: () => value };

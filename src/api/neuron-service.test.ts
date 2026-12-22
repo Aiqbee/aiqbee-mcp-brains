@@ -121,28 +121,64 @@ describe('NeuronService', () => {
     });
   });
 
-  describe('getBrainGraphData', () => {
-    it('assembles graph data from parallel fetches', async () => {
-      const neurons: NeuronDto[] = [{ id: 'n1', name: 'A', brainId: BRAIN_ID, neuronTypeId: 'nt1' }];
-      const types: NeuronTypeDto[] = [{ id: 'nt1', name: 'Practice', brainId: BRAIN_ID, isFileType: false }];
-      const synapses: SynapseDto[] = [{ id: 's1', sourceNeuronId: 'n1', targetNeuronId: 'n1', brainId: BRAIN_ID }];
-
+  describe('list progress', () => {
+    it('reports running and total counts after each page', async () => {
+      const page1: NeuronDto[] = [{ id: 'n1', name: 'A', brainId: BRAIN_ID, neuronTypeId: 'nt1' }];
+      const page2: NeuronDto[] = [{ id: 'n2', name: 'B', brainId: BRAIN_ID, neuronTypeId: 'nt1' }];
       (api.get as any)
-        // listNeurons page 1
-        .mockResolvedValueOnce(paginated(neurons))
-        // listNeuronTypes
-        .mockResolvedValueOnce(paginated(types))
-        // listSynapses page 1
-        .mockResolvedValueOnce(paginated(synapses));
+        .mockResolvedValueOnce(paginated(page1, 1, 2, 2))
+        .mockResolvedValueOnce(paginated(page2, 2, 2, 2));
+      const progress = vi.fn();
 
-      const result = await service.getBrainGraphData(BRAIN_ID, 'Test Brain');
+      await service.listNeurons(BRAIN_ID, progress);
 
-      expect(result.brainId).toBe(BRAIN_ID);
-      expect(result.brainName).toBe('Test Brain');
-      expect(result.neurons).toEqual(neurons);
-      expect(result.neuronTypes).toEqual(types);
-      expect(result.synapses).toEqual(synapses);
-      expect(result.counts).toEqual({ neurons: 1, neuronTypes: 1, synapses: 1 });
+      expect(progress.mock.calls).toEqual([[1, 2], [2, 2]]);
+    });
+  });
+
+  describe('getNeuron', () => {
+    it('fetches one neuron by id', async () => {
+      (api.get as any).mockResolvedValueOnce({ id: 'n1' });
+
+      await service.getNeuron('n1');
+
+      expect(api.get).toHaveBeenCalledWith('/api/neurons/n1');
+    });
+  });
+
+  describe('getGraph', () => {
+    it('requests the graph with no query by default', async () => {
+      (api.get as any).mockResolvedValueOnce({});
+
+      await service.getGraph(BRAIN_ID);
+
+      expect(api.get).toHaveBeenCalledWith('/api/brains/brain-001/graph');
+    });
+
+    it('passes limit, focus and depth', async () => {
+      (api.get as any).mockResolvedValueOnce({});
+
+      await service.getGraph(BRAIN_ID, { limit: 300, focusNeuronId: 'n1', depth: '1' });
+
+      expect(api.get).toHaveBeenCalledWith('/api/brains/brain-001/graph?limit=300&focusNeuronId=n1&depth=1');
+    });
+  });
+
+  describe('getGraphPage', () => {
+    it('omits the cursor on the first page', async () => {
+      (api.get as any).mockResolvedValueOnce({});
+
+      await service.getGraphPage(BRAIN_ID, 1000);
+
+      expect(api.get).toHaveBeenCalledWith('/api/brains/brain-001/graph/pages?pageSize=1000');
+    });
+
+    it('URL-encodes the opaque cursor', async () => {
+      (api.get as any).mockResolvedValueOnce({});
+
+      await service.getGraphPage(BRAIN_ID, 1000, 'a+b/c=');
+
+      expect(api.get).toHaveBeenCalledWith('/api/brains/brain-001/graph/pages?pageSize=1000&cursor=a%2Bb%2Fc%3D');
     });
   });
 });

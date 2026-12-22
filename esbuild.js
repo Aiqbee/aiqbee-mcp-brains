@@ -35,7 +35,37 @@ function loadEnvFile(filePath) {
 
 const envVars = loadEnvFile(envFile);
 
+// Scripts for the brain graph webview, served from dist/media (see BrainGraphPanel).
+const GRAPH_MEDIA_DIR = path.resolve(__dirname, 'dist', 'media');
+
+/** force-graph comes from npm so audits and upgrades see it; the webview loads its browser build. */
+function copyForceGraph() {
+  fs.mkdirSync(GRAPH_MEDIA_DIR, { recursive: true });
+  // The package's "exports" map only exposes its entry points; the UMD build sits beside them.
+  const distDir = path.dirname(require.resolve('force-graph'));
+  fs.copyFileSync(
+    path.join(distDir, 'force-graph.min.js'),
+    path.join(GRAPH_MEDIA_DIR, 'force-graph.min.js'),
+  );
+}
+
 async function main() {
+  copyForceGraph();
+
+  const graphModelCtx = await esbuild.context({
+    entryPoints: ['src/views/graph-webview/graph-model.ts'],
+    bundle: true,
+    format: 'iife',
+    globalName: 'AiqbeeGraph',
+    minify: production,
+    sourcemap: !production,
+    sourcesContent: false,
+    platform: 'browser',
+    target: 'es2020',
+    outfile: path.join(GRAPH_MEDIA_DIR, 'graph-model.js'),
+    logLevel: 'info',
+  });
+
   const ctx = await esbuild.context({
     entryPoints: ['src/extension.ts'],
     bundle: true,
@@ -57,11 +87,11 @@ async function main() {
   });
 
   if (watch) {
-    await ctx.watch();
+    await Promise.all([ctx.watch(), graphModelCtx.watch()]);
     console.log('Watching for changes...');
   } else {
-    await ctx.rebuild();
-    await ctx.dispose();
+    await Promise.all([ctx.rebuild(), graphModelCtx.rebuild()]);
+    await Promise.all([ctx.dispose(), graphModelCtx.dispose()]);
   }
 }
 
