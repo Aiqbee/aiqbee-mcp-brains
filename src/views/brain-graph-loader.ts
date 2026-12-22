@@ -22,13 +22,17 @@ export const EXPAND_LIMIT = 500;
 
 /** Where loaded graph data goes. Calls arrive in order: meta, then batches, then done. */
 export interface GraphLoadSink {
-  /** Whole-brain totals and types. `canExpand` is false when the server has no `/graph` endpoint. */
+  /** Whole-brain totals and types. `canExpand` says whether `expand` can add neighbours. */
   meta(info: { totals: BrainGraphTotals; types: BrainGraphType[]; canExpand: boolean }): void;
   /** New neurons and links only; every link's ends are in this batch or an earlier one. */
   batch(nodes: BrainGraphNode[], links: BrainGraphLink[]): void;
   /** Progress while downloading, before anything can be drawn. */
   progress(message: string): void;
-  done(summary: { loaded: number; total: number }): void;
+  /**
+   * Loading has finished. `changed` is true when the brain changed during the load and it was
+   * restarted: neurons deleted meanwhile may still be drawn until the graph is reopened.
+   */
+  done(summary: { loaded: number; total: number; changed: boolean }): void;
   /** Loading more failed after the first draw; the graph stays on screen. */
   backgroundError(message: string): void;
 }
@@ -42,6 +46,12 @@ export interface GraphLoaderOptions {
    * and the list endpoints do not check brain access (see docs/change-requests).
    */
   listFallback?: boolean;
+}
+
+/** What `expand` added. `truncated` means the server held back more neighbours than it sent. */
+export interface ExpandResult {
+  added: number;
+  truncated: boolean;
 }
 
 /** Shown when the cloud API will not return a brain's graph. */
@@ -77,6 +87,10 @@ export class BrainGraphLoader {
   private total = 0;
   private cancelled = false;
   private background: Promise<void> | undefined;
+  /** Set when a load restarted because the brain changed under it. */
+  private changed = false;
+  /** Hive Server only: the whole brain, downloaded once, for local expansion and content. */
+  private legacy: LegacyGraph | undefined;
   private readonly maxNeurons: number;
   private readonly listFallback: boolean;
 
@@ -92,7 +106,12 @@ export class BrainGraphLoader {
   }
 
   get canExpand(): boolean {
-    return this.mode === 'graph';
+    return this.mode !== undefined;
+  }
+
+  /** A neuron from the downloaded lists (Hive Server only), for when it cannot be fetched. */
+  cachedNeuron(neuronId: string): NeuronDto | undefined {
+    return this.legacy?.neurons.get(neuronId);
   }
 
   /** Stops sending data. Requests already in flight finish but are discarded. */
@@ -139,15 +158,32 @@ export class BrainGraphLoader {
     return this.background;
   }
 
-  /** Adds a neuron's neighbours. Returns how many neurons were new. */
-  async expand(neuronId: string): Promise<number> {
-    if (this.mode !== 'graph') return 0;
+  /** Adds a neuron's neighbours. */
+  async expand(neuronId: string): Promise<ExpandResult> {
+    if (this.mode === 'legacy') return this.expandLocally(neuronId);
+    if (this.mode !== 'graph') return { added: 0, truncated: false };
     const graph = await this.call(() => this.neurons.getGraph(this.brainId, {
       focusNeuronId: neuronId, depth: '1', limit: EXPAND_LIMIT,
     }));
-    if (this.cancelled) return 0;
+    if (this.cancelled) return { added: 0, truncated: false };
+    return { added: this.sendExpansion(graph.nodes, graph.links), truncated: graph.truncated };
+  }
+
+  /** Expands from the downloaded lists: the most connected neighbours first, as the server does. */
+  private expandLocally(neuronId: string): ExpandResult {
+    const legacy = this.legacy;
+    if (!legacy || this.cancelled) return { added: 0, truncated: false };
+    const neighbours = legacy.adjacency.get(neuronId) ?? new Set<string>();
+    const unsent = legacy.nodes.filter((n) => neighbours.has(n.id) && !this.sentNodes.has(n.id));
+    const chosen = unsent.slice(0, EXPAND_LIMIT);
+    const focus = legacy.nodes.filter((n) => n.id === neuronId);
+    return { added: this.sendExpansion([...focus, ...chosen], legacy.links), truncated: unsent.length > chosen.length };
+  }
+
+  /** Sends expanded neurons, which do not count towards `maxNeurons`. Returns how many were new. */
+  private sendExpansion(nodes: BrainGraphNode[], links: BrainGraphLink[]): number {
     const before = this.sentNodes.size;
-    this.send(graph.nodes, graph.links, Number.POSITIVE_INFINITY);
+    this.send(nodes, links, Number.POSITIVE_INFINITY);
     const added = this.sentNodes.size - before;
     this.expanded += added;
     return added;
@@ -159,6 +195,7 @@ export class BrainGraphLoader {
     } catch (err) {
       if (err instanceof GraphChangedError) {
         // The brain changed part-way; start again once. Merging by id drops repeats.
+        this.changed = true;
         await this.followPages();
       } else if (err instanceof PagesUnsupportedError) {
         // No /graph/pages on this server yet: /graph alone gives up to 2,000 neurons.
@@ -213,11 +250,16 @@ export class BrainGraphLoader {
     if (this.cancelled) return;
 
     const graph = graphFromLists(neurons, synapses);
+    this.legacy = {
+      ...graph,
+      neurons: new Map(neurons.map((n) => [n.id, n])),
+      adjacency: adjacencyOf(graph.links),
+    };
     this.total = graph.nodes.length;
     this.sink.meta({
       totals: { neurons: neurons.length, synapses: synapses.length, neuronTypes: types.length },
       types: types.map((t) => ({ id: t.id, name: t.name })),
-      canExpand: false,
+      canExpand: true,
     });
     this.send(graph.nodes, graph.links);
     this.finish();
@@ -249,7 +291,7 @@ export class BrainGraphLoader {
 
   private finish(): void {
     if (!this.cancelled) {
-      this.sink.done({ loaded: this.sentNodes.size, total: Math.max(this.total, this.sentNodes.size) });
+      this.sink.done({ loaded: this.sentNodes.size, total: Math.max(this.total, this.sentNodes.size), changed: this.changed });
     }
   }
 }
@@ -276,6 +318,27 @@ export function graphFromLists(neurons: NeuronDto[], synapses: SynapseDto[]): { 
     .map((n) => ({ id: n.id, name: n.name, typeId: n.neuronTypeId, degree: degree.get(n.id) ?? 0 }))
     .sort((a, b) => b.degree - a.degree || compare(a.name, b.name) || compare(a.id, b.id));
   return { nodes, links };
+}
+
+interface LegacyGraph {
+  nodes: BrainGraphNode[];
+  links: BrainGraphLink[];
+  neurons: Map<string, NeuronDto>;
+  adjacency: Map<string, Set<string>>;
+}
+
+function adjacencyOf(links: BrainGraphLink[]): Map<string, Set<string>> {
+  const adjacency = new Map<string, Set<string>>();
+  const add = (a: string, b: string) => {
+    let set = adjacency.get(a);
+    if (!set) adjacency.set(a, (set = new Set()));
+    set.add(b);
+  };
+  for (const link of links) {
+    add(link.source, link.target);
+    add(link.target, link.source);
+  }
+  return adjacency;
 }
 
 function compare(a: string, b: string): number {

@@ -156,7 +156,7 @@ describe('BrainGraphPanel', () => {
 
       expect(posted(panel, 'graphMeta')).toEqual([expect.objectContaining({ canExpand: true, totals: GRAPH.totals })]);
       expect(posted(panel, 'graphBatch')).toEqual([{ type: 'graphBatch', nodes: GRAPH.nodes, links: GRAPH.links }]);
-      expect(posted(panel, 'graphDone')).toEqual([{ type: 'graphDone', loaded: 2, total: 2 }]);
+      expect(posted(panel, 'graphDone')).toEqual([{ type: 'graphDone', loaded: 2, total: 2, changed: false }]);
       const urls = vi.mocked(fetch).mock.calls.map(([u]) => String(u));
       expect(urls.some((u) => u.includes('/api/neurons?'))).toBe(false);
     });
@@ -171,7 +171,7 @@ describe('BrainGraphPanel', () => {
 
       await panel.webview.receive({ type: 'ready' });
 
-      expect(posted(panel, 'graphMeta')).toEqual([expect.objectContaining({ canExpand: false })]);
+      expect(posted(panel, 'graphMeta')).toEqual([expect.objectContaining({ canExpand: true })]);
       expect(posted(panel, 'graphBatch')[0].nodes).toEqual([{ id: 'a', name: 'A', typeId: 't1', degree: 0 }]);
       expect(posted(panel, 'graphDone')).toHaveLength(1);
     });
@@ -192,8 +192,36 @@ describe('BrainGraphPanel', () => {
       await panel.webview.receive({ type: 'loadNeuron', neuronId: 'n1', requestId: 7 });
 
       expect(posted(panel, 'neuronDetail')).toEqual([
-        { type: 'neuronDetail', requestId: 7, neuronId: 'n1', name: 'One', content: 'Body' },
+        { type: 'neuronDetail', requestId: 7, neuronId: 'n1', name: 'One', content: 'Body', typeId: 't1' },
       ]);
+    });
+
+    it('opens a neuron from the downloaded lists on a Hive Server without /neurons/{id}', async () => {
+      routeFetch({
+        '/graph': () => jsonResponse({ detail: 'Not Found' }, 404),
+        '/api/neurons/a': () => jsonResponse({ detail: 'Not Found' }, 404),
+        '/api/neurons?': () => jsonResponse({ records: [{ id: 'a', name: 'A', content: 'Cached', brainId: 'same-id', neuronTypeId: 't1' }], totalRecords: 1, page: 1, totalPages: 1 }),
+      });
+      const panel = open('hive-1');
+      await panel.webview.receive({ type: 'ready' });
+
+      await panel.webview.receive({ type: 'loadNeuron', neuronId: 'a', requestId: 1 });
+
+      expect(posted(panel, 'neuronDetail')).toEqual([expect.objectContaining({ neuronId: 'a', content: 'Cached' })]);
+    });
+
+    it('does not show content read under a sign-in that has since changed', async () => {
+      routeFetch({ '/api/neurons/n1': () => jsonResponse({ id: 'n1', name: 'One', content: 'Secret', brainId: 'same-id', neuronTypeId: 't1' }) });
+      const session = sessions.require('cloud');
+      vi.spyOn(session, 'user', 'get')
+        .mockReturnValueOnce({ id: 'first' } as any)
+        .mockReturnValue({ id: 'second' } as any);
+      const panel = open('cloud');
+
+      await panel.webview.receive({ type: 'loadNeuron', neuronId: 'n1', requestId: 2 });
+
+      expect(posted(panel, 'neuronDetail')).toEqual([]);
+      expect(posted(panel, 'neuronDetailError')).toEqual([expect.objectContaining({ requestId: 2 })]);
     });
 
     it('reports a neuron that cannot be loaded', async () => {

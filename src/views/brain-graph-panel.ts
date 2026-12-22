@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
+import { ApiRequestError } from '../api/api-client.js';
 import type { NeuronService } from '../api/neuron-service.js';
-import type { BrainWithAccessDto } from '../api/types.js';
+import type { BrainWithAccessDto, NeuronDto } from '../api/types.js';
 import type { ServerSession } from '../connection/server-session.js';
 import { BrainGraphLoader, MAX_GRAPH_NEURONS, type GraphLoadSink } from './brain-graph-loader.js';
 
@@ -172,9 +173,9 @@ export class BrainGraphPanel {
         post({ type: 'graphBatch', nodes, links });
       },
       progress: (message) => post({ type: 'graphProgress', message }),
-      done: ({ loaded, total }) => {
-        log.appendLine(`[${this.brainName}] Loaded ${loaded} of ${total} neurons`);
-        post({ type: 'graphDone', loaded, total });
+      done: ({ loaded, total, changed }) => {
+        log.appendLine(`[${this.brainName}] Loaded ${loaded} of ${total} neurons${changed ? ' (brain changed while loading)' : ''}`);
+        post({ type: 'graphDone', loaded, total, changed });
       },
       backgroundError: (message) => {
         log.appendLine(`[${this.brainName}] Loading more failed: ${message}`);
@@ -185,14 +186,20 @@ export class BrainGraphPanel {
 
   /** Content is fetched only when a neuron is opened, so editing always starts from the latest. */
   private async handleLoadNeuron(message: { neuronId: string; requestId: number }): Promise<void> {
+    // Content read under one sign-in is never shown under another.
+    const userId = this.session.user?.id;
     try {
-      const neuron = await this.session.call(() => this.neuronService.getNeuron(message.neuronId));
+      const neuron = await this.fetchNeuron(message.neuronId);
+      if (this.session.user?.id !== userId) {
+        throw new Error('Your sign-in changed while this neuron was loading. Open it again.');
+      }
       this.panel.webview.postMessage({
         type: 'neuronDetail',
         requestId: message.requestId,
         neuronId: message.neuronId,
         name: neuron.name,
         content: neuron.content ?? '',
+        typeId: neuron.neuronTypeId,
       });
     } catch (err) {
       this.panel.webview.postMessage({
@@ -204,10 +211,25 @@ export class BrainGraphPanel {
     }
   }
 
+  /**
+   * The latest copy of a neuron. A Hive Server without `/neurons/{id}` falls back to the copy
+   * downloaded with the graph, as the graph did before content was fetched on demand.
+   */
+  private async fetchNeuron(neuronId: string): Promise<NeuronDto> {
+    try {
+      return await this.session.call(() => this.neuronService.getNeuron(neuronId));
+    } catch (err) {
+      const cached = this.loader?.cachedNeuron(neuronId);
+      const unsupported = err instanceof ApiRequestError && (err.status === 404 || err.status === 405);
+      if (cached && unsupported) return cached;
+      throw err;
+    }
+  }
+
   private async handleExpandNeuron(message: { neuronId: string }): Promise<void> {
     try {
-      const added = (await this.loader?.expand(message.neuronId)) ?? 0;
-      this.panel.webview.postMessage({ type: 'expandResult', neuronId: message.neuronId, added });
+      const result = (await this.loader?.expand(message.neuronId)) ?? { added: 0, truncated: false };
+      this.panel.webview.postMessage({ type: 'expandResult', neuronId: message.neuronId, ...result });
     } catch (err) {
       this.panel.webview.postMessage({ type: 'expandError', neuronId: message.neuronId, message: errorMessage(err) });
     }
@@ -682,7 +704,9 @@ export class BrainGraphPanel {
     let linkWidth = 1.5;
     let currentPopupNode = null;
     let detailRequestId = 0;        // only the latest neuron opened is shown
-    let shownDetail = null;         // { neuronId, name, content } in the open popup
+    let shownDetail = null;         // { neuronId, name, content, typeId } in the open popup
+    let backgroundError = null;     // a failed background load, kept until Retry
+    let brainChanged = false;       // the brain changed while loading; reopening refreshes it
     let pendingSave = null;
 
     // --- Elements ---
@@ -756,12 +780,14 @@ export class BrainGraphPanel {
     // --- Retry ---
     loadingRetry.addEventListener('click', () => {
       loadingRetry.hidden = true;
+      backgroundError = null;
       loadingSpinner.style.display = '';
       loadingText.textContent = 'Loading brain...';
       vscode.postMessage({ type: 'retryLoad' });
     });
     loadingStatusRetry.addEventListener('click', () => {
       loadFinished = false;
+      backgroundError = null;
       updateStatus();
       vscode.postMessage({ type: 'retryLoad' });
     });
@@ -836,7 +862,7 @@ export class BrainGraphPanel {
     }
 
     function showNodeDetail(node, name, content) {
-      shownDetail = { neuronId: node.id, name: name, content: content };
+      shownDetail = { neuronId: node.id, name: name, content: content, typeId: node.typeId };
       popupTitle.textContent = name;
       if (CAN_WRITE) {
         popupBody.innerHTML =
@@ -869,7 +895,9 @@ export class BrainGraphPanel {
         nameInput.focus();
         return;
       }
-      pendingSave = { neuronId: node.id, name: name, content: contentInput.value, neuronTypeId: node.typeId };
+      // The type comes from the copy just fetched, so a save never undoes another client's change.
+      const typeId = shownDetail && shownDetail.neuronId === node.id ? shownDetail.typeId : node.typeId;
+      pendingSave = { neuronId: node.id, name: name, content: contentInput.value, neuronTypeId: typeId };
       vscode.postMessage(Object.assign({ type: 'saveNeuron' }, pendingSave));
     }
 
@@ -1053,7 +1081,7 @@ export class BrainGraphPanel {
         loadingOverlay.style.display = 'none';
       }
       updateStatus();
-      if (model.pending > 0) {
+      if (model.hasWork) {
         pumpTimer = setTimeout(pump, STEP_INTERVAL_MS);
       } else {
         afterQueueDrained();
@@ -1061,7 +1089,7 @@ export class BrainGraphPanel {
     }
 
     function schedulePump() {
-      if (!pumpTimer && model.pending > 0) {
+      if (!pumpTimer && model.hasWork) {
         pumpTimer = setTimeout(pump, graphInstance ? STEP_INTERVAL_MS : 0);
       }
     }
@@ -1081,8 +1109,9 @@ export class BrainGraphPanel {
       updateStatus();
     }
 
-    function updateStatus(errorMessage) {
+    function updateStatus() {
       if (!graphInstance) return;
+      const errorMessage = backgroundError;
       const total = finalSummary ? finalSummary.total : totals ? totals.neurons : model.nodes.length;
       const target = Math.min(total, finalSummary ? finalSummary.loaded : neuronLimit);
       const drawing = !loadFinished || model.pending > 0;
@@ -1100,6 +1129,8 @@ export class BrainGraphPanel {
       } else if (model.nodes.length < total) {
         text = 'Showing ' + formatCount(model.nodes.length) + ' of ' + formatCount(total) + ' neurons, most connected first.' +
           (canExpand ? ' Open a neuron to show its connections.' : '');
+      } else if (brainChanged) {
+        text = 'The brain changed while it was loading. Reopen the graph to see the latest.';
       } else {
         loadingStatus.style.display = 'none';
         return;
@@ -1156,15 +1187,19 @@ export class BrainGraphPanel {
         case 'graphDone':
           loadFinished = true;
           finalSummary = { loaded: msg.loaded, total: msg.total };
-          if (model.pending === 0) afterQueueDrained();
+          brainChanged = !!msg.changed;
+          updateStatus();
+          if (!model.hasWork) afterQueueDrained();
           break;
         case 'graphBackgroundError':
           loadFinished = true;
-          updateStatus(msg.message);
+          backgroundError = msg.message;
+          updateStatus();
           break;
         case 'error':
           if (graphInstance) {
-            updateStatus(msg.message);
+            backgroundError = msg.message;
+            updateStatus();
           } else {
             loadingSpinner.style.display = 'none';
             loadingText.innerHTML = '<span style="color:#f48771">' + escHtml(msg.message) + '</span>';
@@ -1172,15 +1207,21 @@ export class BrainGraphPanel {
             loadingOverlay.style.display = 'flex';
           }
           break;
-        case 'neuronDetail':
-          if (model.get(msg.neuronId) && model.get(msg.neuronId).name !== msg.name) {
-            model.rename(msg.neuronId, msg.name); // renamed elsewhere since the graph loaded
+        case 'neuronDetail': {
+          if (msg.requestId !== detailRequestId) break; // an older request; a newer one is coming
+          const node = model.get(msg.neuronId);
+          if (node && (node.name !== msg.name || (msg.typeId && node.typeId !== msg.typeId))) {
+            // Changed elsewhere since the graph loaded.
+            model.rename(msg.neuronId, msg.name);
+            if (msg.typeId) node.typeId = msg.typeId;
             redraw();
           }
-          if (msg.requestId === detailRequestId && currentPopupNode && currentPopupNode.id === msg.neuronId) {
+          if (isOpen(msg.neuronId)) {
+            renderPopupMeta(currentPopupNode);
             showNodeDetail(currentPopupNode, msg.name, msg.content);
           }
           break;
+        }
         case 'neuronDetailError':
           if (msg.requestId === detailRequestId && currentPopupNode && currentPopupNode.id === msg.neuronId) {
             showDetailError(currentPopupNode, msg.message);
@@ -1190,10 +1231,16 @@ export class BrainGraphPanel {
           const node = model.get(msg.neuronId);
           const open = currentPopupNode && currentPopupNode.id === msg.neuronId;
           if (msg.added === 0) {
-            // The degree can count links that are never drawn (self-links), so nothing may be new.
+            // Asking again would return the same neurons, so the button goes either way.
             const btn = document.getElementById('popup-btn-expand');
             if (open && btn) btn.remove();
-            if (open) showPopupNotice("All of this neuron's connections are already shown.");
+            if (open) {
+              // Truncated: the server sent only neurons already drawn and held the rest back.
+              // Otherwise the degree counted links that are never drawn, such as self-links.
+              showPopupNotice(msg.truncated
+                ? "This neuron has more connections than can be shown here."
+                : "All of this neuron's connections are already shown.");
+            }
             break;
           }
           if (open) closePopup();

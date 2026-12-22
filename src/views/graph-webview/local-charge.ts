@@ -46,7 +46,18 @@ export function forceLocalCharge<T extends ChargeNode>(
   const distanceMax2 = distanceMax * distanceMax;
 
   let pinnedTree: Quadtree<T> | undefined;
-  let pinnedKey = '';
+  /** The pinned neurons and positions the tree was built from, compared exactly. */
+  let pinnedNodes: T[] = [];
+  let pinnedXY = new Float64Array(0);
+
+  const pinnedUnchanged = (pinned: T[]): boolean => {
+    if (pinned.length !== pinnedNodes.length) return false;
+    for (let i = 0; i < pinned.length; i++) {
+      const n = pinned[i];
+      if (n !== pinnedNodes[i] || n.fx !== pinnedXY[2 * i] || n.fy !== pinnedXY[2 * i + 1]) return false;
+    }
+    return true;
+  };
 
   const visitTree = (tree: Quadtree<T>, node: T, alpha: number) => {
     tree.visit((quad, x1, _y1, x2) => apply(node, quad as Quad<T>, x1, x2, alpha, strength, theta2, distanceMin2, distanceMax2));
@@ -54,13 +65,12 @@ export function forceLocalCharge<T extends ChargeNode>(
 
   /** The quadtree of pinned neurons, rebuilt only when one is added, freed or moved. */
   const treeOfPinned = (pinned: T[]): Quadtree<T> => {
-    let key = pinned.length;
-    for (const n of pinned) key = (key * 31 + n.fx! * 7 + n.fy!) % 1e15;
-    const keyText = `${pinned.length}:${key}`;
-    if (!pinnedTree || keyText !== pinnedKey) {
+    if (!pinnedTree || !pinnedUnchanged(pinned)) {
       pinnedTree = quadtree(pinned, (d) => d.fx!, (d) => d.fy!);
       pinnedTree.visitAfter((quad) => accumulate(quad as Quad<T>, strength, true));
-      pinnedKey = keyText;
+      pinnedNodes = pinned;
+      pinnedXY = new Float64Array(pinned.length * 2);
+      pinned.forEach((n, i) => { pinnedXY[2 * i] = n.fx!; pinnedXY[2 * i + 1] = n.fy!; });
     }
     return pinnedTree;
   };

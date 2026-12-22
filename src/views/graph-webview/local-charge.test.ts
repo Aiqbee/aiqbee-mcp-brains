@@ -69,6 +69,22 @@ describe('forceLocalCharge', () => {
     expect(free.vx).toBeGreaterThan(0); // now pushed away from -x
   });
 
+  it('sees even a tiny move of one pinned neuron among many', () => {
+    const nodes = scatter(400, 7).map((n, i) => (i === 0 ? n : { ...n, fx: n.x, fy: n.y }));
+    const force = forceLocalCharge(-30, 0);
+    force.initialize(nodes);
+    force(1);
+
+    const moved = nodes[200];
+    moved.x = moved.fx = moved.fx! + 1e-3;
+    nodes[0].vx = nodes[0].vy = 0;
+    force(1);
+
+    const [vx, vy] = bruteForce(nodes, -30, 1)[0];
+    expect(nodes[0].vx).toBeCloseTo(vx, 12);
+    expect(nodes[0].vy).toBeCloseTo(vy, 12);
+  });
+
   it('stays close to the exact force with the default theta', () => {
     const nodes = scatter(300, 7);
     const force = forceLocalCharge(-200);

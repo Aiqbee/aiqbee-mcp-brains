@@ -147,6 +147,12 @@ export class GraphModel {
     return this.queue.length;
   }
 
+  /** Whether `step` would add anything: a queued neuron, or a link whose ends are both drawn. */
+  get hasWork(): boolean {
+    return this.queue.length > 0 ||
+      this.waiting.some((l) => !this.linkIds.has(l.id) && this.byId.has(l.source) && this.byId.has(l.target));
+  }
+
   has(id: string): boolean {
     return this.byId.has(id);
   }

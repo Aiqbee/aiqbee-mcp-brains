@@ -82,7 +82,7 @@ describe('BrainGraphLoader', () => {
     expect(service.getGraph).toHaveBeenCalledWith(BRAIN, { limit: FIRST_LIMIT });
     expect(sink.meta).toHaveBeenCalledWith(expect.objectContaining({ canExpand: true, types: TYPES }));
     expect(sink.batch).toHaveBeenCalledWith([node(1), node(2)], [link(1, 2)]);
-    expect(sink.done).toHaveBeenCalledWith({ loaded: 2, total: 2 });
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 2, total: 2, changed: false });
     expect(service.getGraphPage).not.toHaveBeenCalled();
   });
 
@@ -101,7 +101,7 @@ describe('BrainGraphLoader', () => {
     expect(sink.batch.mock.calls[1]).toEqual([[node(2)], [link(1, 2)]]);
     expect(sink.batch.mock.calls[2]).toEqual([[node(3)], [link(2, 3)]]);
     expect(sentNodeIds()).toEqual(['n0', 'n1', 'n2', 'n3']);
-    expect(sink.done).toHaveBeenCalledWith({ loaded: 4, total: 4 });
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 4, total: 4, changed: false });
   });
 
   it('stops at the neuron limit and leaves out links to neurons past it', async () => {
@@ -115,7 +115,7 @@ describe('BrainGraphLoader', () => {
     expect(sentNodeIds()).toEqual(['n0', 'n1', 'n2']);
     expect(sink.batch.mock.calls[1][1]).toEqual([link(1, 2)]);
     expect(service.getGraphPage).toHaveBeenCalledTimes(1);
-    expect(sink.done).toHaveBeenCalledWith({ loaded: 3, total: 10 });
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 3, total: 10, changed: false });
   });
 
   it('falls back to /graph at its maximum when the server has no pages', async () => {
@@ -131,7 +131,7 @@ describe('BrainGraphLoader', () => {
     expect(service.getGraph).toHaveBeenLastCalledWith(BRAIN, { limit: GRAPH_LIMIT_MAX });
     expect(sentNodeIds()).toEqual(['n0', 'n1', 'n2', 'n3']);
     expect(sink.backgroundError).not.toHaveBeenCalled();
-    expect(sink.done).toHaveBeenCalledWith({ loaded: 4, total: 3000 });
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 4, total: 3000, changed: false });
   });
 
   it('reports a 404 on a later page instead of treating pages as unsupported', async () => {
@@ -161,7 +161,8 @@ describe('BrainGraphLoader', () => {
 
     expect(service.getGraphPage).toHaveBeenCalledTimes(3);
     expect(sentNodeIds()).toEqual(['n0', 'n1', 'n2']);
-    expect(sink.done).toHaveBeenCalled();
+    // Neurons deleted between the two runs may still be drawn, so the panel is told.
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 3, total: 3, changed: true });
   });
 
   it('keeps the first view and reports a failure to load more', async () => {
@@ -188,7 +189,7 @@ describe('BrainGraphLoader', () => {
     await l.loadMore();
 
     expect(sentNodeIds()).toEqual(['n0', 'n1']);
-    expect(sink.done).toHaveBeenCalledWith({ loaded: 2, total: 2 });
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 2, total: 2, changed: false });
   });
 
   it('rejects when the first request fails for another reason', async () => {
@@ -231,8 +232,18 @@ describe('BrainGraphLoader', () => {
       const added = await l.expand('n1');
 
       expect(service.getGraph).toHaveBeenLastCalledWith(BRAIN, { focusNeuronId: 'n1', depth: '1', limit: 500 });
-      expect(added).toBe(2);
+      expect(added).toEqual({ added: 2, truncated: false });
       expect(sink.batch.mock.calls[1]).toEqual([[node(5), node(6)], [link(1, 5), link(1, 6)]]);
+    });
+
+    it('passes on that the server held neighbours back, even when none were new', async () => {
+      service.getGraph
+        .mockResolvedValueOnce(graph([node(0), node(1)], [link(0, 1)], 10, false))
+        .mockResolvedValueOnce(graph([node(0), node(1)], [link(0, 1)], 10, true));
+      const l = loader();
+      await l.load();
+
+      expect(await l.expand('n0')).toEqual({ added: 0, truncated: true });
     });
   });
 
@@ -252,7 +263,7 @@ describe('BrainGraphLoader', () => {
     await l.loadMore();
 
     expect(sentNodeIds()).toEqual(['n0', 'n8', 'n9', 'n1', 'n2']);
-    expect(sink.done).toHaveBeenCalledWith({ loaded: 5, total: 10 });
+    expect(sink.done).toHaveBeenCalledWith({ loaded: 5, total: 10, changed: false });
   });
 
   describe('servers without /graph (Hive Server)', () => {
@@ -280,22 +291,36 @@ describe('BrainGraphLoader', () => {
       expect(sink.meta).toHaveBeenCalledWith({
         totals: { neurons: 2, synapses: 1, neuronTypes: 1 },
         types: TYPES,
-        canExpand: false,
+        canExpand: true,
       });
       expect(sink.batch).toHaveBeenCalledWith(
         [{ id: 'a', name: 'A', typeId: 't1', degree: 1 }, { id: 'b', name: 'B', typeId: 't1', degree: 1 }],
         [{ id: 's1', source: 'a', target: 'b', label: null }],
       );
-      expect(sink.done).toHaveBeenCalledWith({ loaded: 2, total: 2 });
-      expect(l.canExpand).toBe(false);
+      expect(sink.done).toHaveBeenCalledWith({ loaded: 2, total: 2, changed: false });
+      expect(l.canExpand).toBe(true);
     });
 
-    it('does not try to expand', async () => {
+    it('expands from the downloaded lists, so neurons past the limit stay reachable', async () => {
+      const l = loader({ listFallback: true, maxNeurons: 1 });
+      await l.load();
+      expect(sentNodeIds()).toEqual(['a']);
+
+      expect(await l.expand('a')).toEqual({ added: 1, truncated: false });
+
+      expect(sink.batch).toHaveBeenLastCalledWith(
+        [{ id: 'b', name: 'B', typeId: 't1', degree: 1 }],
+        [{ id: 's1', source: 'a', target: 'b', label: null }],
+      );
+      expect(service.getGraph).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the downloaded neurons for when one cannot be fetched', async () => {
       const l = loader({ listFallback: true });
       await l.load();
 
-      expect(await l.expand('a')).toBe(0);
-      expect(service.getGraph).toHaveBeenCalledTimes(1);
+      expect(l.cachedNeuron('a')?.content).toBe('not sent');
+      expect(l.cachedNeuron('missing')).toBeUndefined();
     });
   });
 });

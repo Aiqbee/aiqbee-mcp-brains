@@ -57,6 +57,28 @@ describe('GraphModel', () => {
     expect(model.step(1, 0).links.map((l) => l.id)).toEqual(['a-b']);
   });
 
+  it('has work for a link that arrives on its own between drawn neurons', () => {
+    const model = new GraphModel();
+    model.enqueue([node('a'), node('b')], []);
+    model.step(10, 0);
+    expect(model.hasWork).toBe(false);
+
+    model.enqueue([], [link('a', 'b')]);
+
+    expect(model.pending).toBe(0);
+    expect(model.hasWork).toBe(true);
+    expect(model.step(10, 0).links.map((l) => l.id)).toEqual(['a-b']);
+    expect(model.hasWork).toBe(false);
+  });
+
+  it('has no work for a link still waiting for a neuron', () => {
+    const model = new GraphModel();
+    model.enqueue([node('a')], [link('a', 'z')]);
+    model.step(10, 0);
+
+    expect(model.hasWork).toBe(false);
+  });
+
   it('never draws self-loops', () => {
     const model = new GraphModel();
     model.enqueue([node('a')], [link('a', 'a')]);
