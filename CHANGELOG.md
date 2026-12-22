@@ -2,7 +2,7 @@
 
 All notable changes to **Aiqbee MCP Brains** will be documented in this file.
 
-## [Unreleased]
+## [0.3.2] - 2026-12-22
 
 ### Changed
 
@@ -19,6 +19,8 @@ All notable changes to **Aiqbee MCP Brains** will be documented in this file.
 
 - Updated dependencies to clear all `npm audit` findings, including `@vscode/vsce` 4 and `esbuild` 0.28.
 - `force-graph` (1.52.1) is now an npm dependency instead of a copied file, so audits and updates see it.
+
+## [0.3.1] - 2026-11-21
 
 ### Fixed
 
